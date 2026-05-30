@@ -1,17 +1,30 @@
-# LINE QR Code 自動偵測監控 v2.5
+# LINE QR Code 自動偵測監控 + Pionex 紅包自動領取 v2.6
 
-自動偵測 LINE 視窗中的 QR code 並開啟連結。
+自動偵測 LINE 視窗中的 QR code，開啟連結後自動點擊「立即領取紅包」和「開」按鈕。
 
 ## 功能特色
 
 - ✅ 自動偵測 LINE 視窗中的 QR code
-- ✅ 使用 screencapture 命令,避免卡住問題
-- ✅ 3 秒超時保護機制
-- ✅ 支援多種影像前處理方法提高辨識率
-- ✅ 自動開啟偵測到的連結
-- ✅ 背景執行模式
+- ✅ 自動點擊 Pionex 紅包「立即領取」+「開」按鈕
+- ✅ 使用 Quartz API 截圖（不觸發權限對話框）
+- ✅ 支援 RustDesk 遠端環境（CGEvent 滑鼠點擊）
+- ✅ 即使 LINE 被其他視窗遮住也能截取
+- ✅ 多尺度模板比對 (OpenCV)
+- ✅ 每小時自動重啟
 - ✅ 完整的日誌記錄
-- ✅ 自動清理舊日誌 (預設啟用)
+- ✅ 自動清理舊日誌
+
+## 設定參數
+
+在 `AutoLINE_scan_qrcode.command` 頂部可調整：
+
+```python
+AUTOCLICK_PAGE_LOAD_WAIT   = 0.25  # 開啟瀏覽器後等待頁面載入的秒數
+AUTOCLICK_AFTER_CLAIM_WAIT = 0.8   # 點完「立即領取」後等待「開」按鈕出現的秒數
+AUTOCLICK_RETRY_INTERVAL   = 0.2   # 找不到按鈕時每次重試的間隔秒數
+AUTOCLICK_MAX_RETRIES      = 10    # 每個按鈕最多重試次數
+MONITOR_RESTART_INTERVAL   = 3600  # 自動重啟間隔秒數（每小時）
+```
 
 ## 使用方式
 
@@ -21,67 +34,21 @@
 python3 AutoLINE_scan_qrcode.command
 ```
 
-**預設行為:** 啟動時會自動清除所有舊日誌檔案
-
 ### 2. 背景執行模式
-
-#### 基本啟動 (自動清除舊日誌)
 
 ```bash
 ./start_monitor_background.sh
 ```
 
-**注意:** 如果監控程式已在運行,會自動停止舊程序並重新啟動。
-
-#### 保留最近 5 個日誌
-
-```bash
-./start_monitor_background.sh --keep-logs 5
-```
-
-#### 每小時自動重啟
-
-```bash
-./start_monitor_background.sh --restart-interval 3600
-```
-
-> 適期重啟可釋放記憶體並確保長期運行的穩定性
-
-#### 查看說明
-
-```bash
-./start_monitor_background.sh --help
-```
-
 ### 3. 管理背景程序
 
-#### 檢查監控狀態
-
 ```bash
-./check_status.sh
-```
-
-顯示資訊:
-
-- 監控程式是否正在運行
-- 程序 PID 和運行時間
-- 最新的日誌檔案
-
-#### 查看即時日誌
-
-```bash
-./view_logs.sh
-```
-
-#### 停止監控
-
-```bash
-./stop_monitor.sh
+./check_status.sh    # 檢查監控狀態
+./view_logs.sh       # 查看即時日誌
+./stop_monitor.sh    # 停止監控
 ```
 
 ## 命令列參數
-
-### Python 腳本參數
 
 ```bash
 python3 AutoLINE_scan_qrcode.command [選項]
@@ -92,38 +59,12 @@ python3 AutoLINE_scan_qrcode.command [選項]
   -h, --help             顯示說明訊息
 ```
 
-### 範例
-
-```bash
-# 預設行為: 自動清除所有舊日誌
-python3 AutoLINE_scan_qrcode.command
-
-# 保留最近 3 個日誌,刪除其他
-python3 AutoLINE_scan_qrcode.command --keep-logs 3
-```
-
-## 日誌檔案
-
-- 日誌檔案格式: `qrcode_monitor_YYYYMMDD_HHMMSS.log`
-- 位置: `logs/` 資料夾
-- 包含時間戳記的完整執行記錄
-- **自動清理:** 預設每次啟動時會清除舊日誌
-
-### 日誌範例
-
-```
-2026-01-18 13:30:00 - INFO - ==================================================
-2026-01-18 13:30:00 - INFO - 🚀 LINE QR Code 自動偵測監控已啟動 (v2 增強版)
-2026-01-18 13:30:00 - INFO - 📝 日誌檔案: /path/to/logs/qrcode_monitor_20260118_133000.log
-2026-01-18 13:30:10 - INFO - ⏱️  運行中... (已檢查 20 次, 已處理 0 個 QR codes)
-2026-01-18 13:30:15 - INFO - 🎯 偵測到新連結: https://example.com
-```
-
 ## 系統需求
 
 - Python 3.x
 - macOS (使用 Quartz 框架)
 - LINE 應用程式
+- Dia 瀏覽器（或其他 Chromium 瀏覽器）
 
 ### 必要套件
 
@@ -132,6 +73,7 @@ python3 AutoLINE_scan_qrcode.command --keep-logs 3
 - opencv-python
 - pyzbar
 - pyobjc-framework-Quartz
+- pyobjc-framework-Cocoa
 - numpy
 
 ### 系統依賴
@@ -140,19 +82,20 @@ python3 AutoLINE_scan_qrcode.command --keep-logs 3
 brew install zbar
 ```
 
-## 注意事項
+### 權限需求
 
-⚠️ LINE 視窗需在前台才能更新聊天內容
-⚠️ 每 0.5 秒檢查一次
-⚠️ 已自動處理 Retina 螢幕解析度
+- **螢幕錄製**: 系統設定 → 隱私權與安全性 → 螢幕錄製 → 加入 python3
+- **輔助使用**: 系統設定 → 隱私權與安全性 → 輔助使用 → 加入 python3
+
+Python3 路徑：`/Users/sean/.asdf/installs/python/3.11.0/bin/python3`
 
 ## 檔案說明
 
 - `AutoLINE_scan_qrcode.command` - 主程式
+- `templates/btn_claim.png` - 「立即領取紅包」按鈕模板
+- `templates/btn_open.png` - 「開」按鈕模板
 - `start_monitor_background.sh` - 背景啟動腳本
 - `check_status.sh` - 檢查監控狀態腳本
 - `stop_monitor.sh` - 停止監控腳本
 - `view_logs.sh` - 查看日誌腳本
 - `logs/` - 日誌檔案目錄
-  - `qrcode_monitor_*.log` - 日誌檔案
-- `qrcode_monitor.pid` - 程序 PID 檔案
