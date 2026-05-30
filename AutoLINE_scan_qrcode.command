@@ -1,6 +1,6 @@
-#!/usr/bin/env python3
+#!/Users/sean/.asdf/installs/python/3.11.0/bin/python3
 # -*- coding: utf-8 -*-
-# Version: 2.5
+# Version: 2.6
 
 import os
 import sys
@@ -10,7 +10,19 @@ import subprocess
 import logging
 import argparse
 import glob
+import tempfile
+import threading
 from datetime import datetime
+
+# ────────────────────────────────────────────
+# 自動點擊紅包設定（可自行調整）
+# ────────────────────────────────────────────
+AUTOCLICK_PAGE_LOAD_WAIT   = 0.25   # 開啟瀏覽器後等待頁面載入的秒數
+AUTOCLICK_AFTER_CLAIM_WAIT = 0.8   # 點完「立即領取紅包」後等待「開」按鈕出現的秒數
+AUTOCLICK_RETRY_INTERVAL   = 0.2   # 找不到按鈕時每次重試的間隔秒數
+AUTOCLICK_MAX_RETRIES      = 10    # 每個按鈕最多重試次數
+MONITOR_RESTART_INTERVAL   = 3600  # 自動重啟間隔秒數（預設 3600 = 每小時）
+# ────────────────────────────────────────────
 
 # 修正 zbar 系統路徑
 os.environ["DYLD_LIBRARY_PATH"] = "/opt/homebrew/opt/zbar/lib:" + os.environ.get(
@@ -36,6 +48,12 @@ parser.add_argument(
     type=int,
     default=0,
     help="執行 N 秒後自動結束 (預設: 0 = 永不結束)",
+)
+parser.add_argument(
+    "--refresh-interval",
+    type=int,
+    default=30,
+    help="每 N 秒短暫激活 LINE 以刷新訊息 (預設: 30, 0 = 停用)",
 )
 args = parser.parse_args()
 
@@ -134,87 +152,121 @@ except ImportError as e:
         sys.exit(1)
 
 
+def _take_fullscreen():
+    """使用 Quartz API 截取全螢幕（不觸發 screencapture 權限對話框）"""
+    try:
+        main_display = Quartz.CGMainDisplayID()
+        logical_w = Quartz.CGDisplayPixelsWide(main_display)
+
+        image_ref = Quartz.CGWindowListCreateImage(
+            Quartz.CGRectInfinite,
+            Quartz.kCGWindowListOptionOnScreenOnly,
+            Quartz.kCGNullWindowID,
+            Quartz.kCGWindowImageDefault,
+        )
+        if image_ref is None:
+            logger.debug("CGWindowListCreateImage 回傳 None")
+            return None, 2
+
+        width = Quartz.CGImageGetWidth(image_ref)
+        height = Quartz.CGImageGetHeight(image_ref)
+
+        import numpy as np
+        bytes_per_row = Quartz.CGImageGetBytesPerRow(image_ref)
+        data_provider = Quartz.CGImageGetDataProvider(image_ref)
+        raw_data = Quartz.CGDataProviderCopyData(data_provider)
+        if raw_data is None:
+            return None, 2
+
+        buf = np.frombuffer(raw_data, dtype=np.uint8)
+        buf = buf.reshape((height, bytes_per_row))
+        img = buf[:, :width * 4].reshape((height, width, 4))[:, :, :3].copy()
+
+        scale = width / logical_w if logical_w else 2
+        return img, scale
+    except Exception as e:
+        logger.debug(f"Quartz 全螢幕截圖失敗: {e}")
+    return None, 2
+
+
+def _crop_window(full_screen, bounds, scale):
+    """從全螢幕截圖裁出指定視窗（bounds 為邏輯座標）"""
+    x = int(bounds.get("X", 0) * scale)
+    y = int(bounds.get("Y", 0) * scale)
+    w = int(bounds.get("Width", 0) * scale)
+    h = int(bounds.get("Height", 0) * scale)
+    x = max(x, 0); y = max(y, 0)
+    cropped = full_screen[y:y + h, x:x + w]
+    return cropped if cropped.size > 0 else None
+
+
+def _capture_window_by_id(window_id):
+    """用 Quartz API 直接截取指定視窗（即使被遮住也能截取）"""
+    try:
+        image_ref = Quartz.CGWindowListCreateImage(
+            Quartz.CGRectNull,
+            Quartz.kCGWindowListOptionIncludingWindow,
+            window_id,
+            Quartz.kCGWindowImageBoundsIgnoreFraming,
+        )
+        if image_ref is None:
+            return None
+
+        width = Quartz.CGImageGetWidth(image_ref)
+        height = Quartz.CGImageGetHeight(image_ref)
+        if width < 10 or height < 10:
+            return None
+
+        # 直接從 CGImage raw data 轉換為 numpy array（避免 AppKit 主線程問題）
+        import numpy as np
+        bytes_per_row = Quartz.CGImageGetBytesPerRow(image_ref)
+        data_provider = Quartz.CGImageGetDataProvider(image_ref)
+        raw_data = Quartz.CGDataProviderCopyData(data_provider)
+        if raw_data is None:
+            return None
+
+        buf = np.frombuffer(raw_data, dtype=np.uint8)
+        buf = buf.reshape((height, bytes_per_row))
+        # macOS CGImage: BGRA format (kCGImageByteOrder32Little + AlphaPremultipliedFirst)
+        # 取前 width*4 bytes 每行，reshape 成 (H, W, 4)，取 BGR 三通道
+        img = buf[:, :width * 4].reshape((height, width, 4))[:, :, :3].copy()
+        return img
+    except Exception as e:
+        logger.debug(f"視窗截取失敗 (wid={window_id}): {e}")
+        return None
+
+
 def get_line_window_image():
-    """截取 LINE 視窗畫面 (使用 screencapture 避免卡住)"""
+    """截取 LINE 視窗畫面（直接截取指定視窗，即使被遮住也能截取）"""
     try:
         options = Quartz.kCGWindowListOptionAll
         window_list = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID)
 
-        # 收集所有符合條件的 LINE 視窗
         line_windows = []
         for window in window_list:
             owner = window.get("kCGWindowOwnerName", "")
             if "LINE" in owner:
-                window_id = window.get("kCGWindowNumber", 0)
                 bounds = window.get("kCGWindowBounds", {})
-                
-                # 過濾掉太小的視窗（可能是通知或小工具）
-                if bounds.get("Width", 0) > 300:
+                if bounds.get("Width", 0) > 300 and bounds.get("Height", 0) > 300:
                     line_windows.append({
-                        "id": window_id,
-                        "bounds": bounds,
-                        "name": window.get("kCGWindowName", "")
+                        "window_id": window.get("kCGWindowNumber", 0),
+                        "name": window.get("kCGWindowName", ""),
                     })
-        
-        # 如果沒有找到 LINE 視窗
+
         if not line_windows:
             return None
-        
-        # 掃描所有 LINE 視窗，返回包含所有視窗截圖的列表
+
         all_frames = []
         for window_info in line_windows:
-            window_id = window_info["id"]
-            
-            logger.debug(f"掃描 LINE 視窗: ID={window_id}, Name={window_info['name']}")
+            logger.debug(f"掃描 LINE 視窗: {window_info['name']}")
+            frame = _capture_window_by_id(window_info["window_id"])
+            if frame is not None:
+                all_frames.append(frame)
 
-            # 使用 screencapture 命令替代 CGWindowListCreateImage
-            import tempfile
-
-            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-                tmp_path = tmp.name
-
-            try:
-                # 使用 screencapture 截取指定視窗,設定 3 秒超時
-                result = subprocess.run(
-                    [
-                        "screencapture",
-                        "-l",
-                        str(window_id),
-                        "-o",
-                        "-x",
-                        tmp_path,
-                    ],
-                    timeout=3,
-                    capture_output=True,
-                    text=True,
-                )
-
-                if result.returncode == 0 and os.path.exists(tmp_path):
-                    # 讀取截圖
-                    import cv2
-
-                    frame = cv2.imread(tmp_path)
-                    os.unlink(tmp_path)  # 刪除臨時檔案
-
-                    if frame is not None:
-                        all_frames.append(frame)
-                else:
-                    if os.path.exists(tmp_path):
-                        os.unlink(tmp_path)
-            except subprocess.TimeoutExpired:
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
-            except Exception as e:
-                logger.error(f"截圖錯誤: {e}")
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
-        
-        # 返回所有截圖的列表，如果有的話
         return all_frames if all_frames else None
 
     except Exception as e:
         logger.error(f"取得視窗列表失敗: {e}")
-
     return None
 
 
@@ -236,6 +288,58 @@ def preprocess_image(frame):
     ]
 
     return processed_frames
+
+
+def activate_line_for_refresh():
+    """短暫將 LINE 帶到前台以刷新訊息，完成後切回原來的 app。
+    
+    如果 LINE 已在前台，直接返回 True 不做任何切換。
+    返回 True 表示 LINE 已被帶到前台（或本來就在前台），False 表示失敗。
+    """
+    try:
+        # 取得目前前台 app
+        result = subprocess.run(
+            [
+                "osascript", "-e",
+                'tell application "System Events" to name of first application process whose frontmost is true',
+            ],
+            capture_output=True, text=True, timeout=2,
+        )
+        current_app = result.stdout.strip()
+
+        # 如果 LINE 已在前台，直接回傳
+        if current_app == "LINE":
+            return True
+
+        logger.info(f"🔄 短暫激活 LINE 以刷新訊息 (當前前台: {current_app or '未知'})")
+    except Exception as e:
+        logger.debug(f"取得前台 app 失敗: {e}")
+        current_app = ""
+
+    activated = False
+    try:
+        subprocess.run(
+            ["osascript", "-e", 'tell application "LINE" to activate'],
+            capture_output=True, timeout=3,
+        )
+        activated = True
+        # 等待 LINE 載入新訊息
+        time.sleep(1.5)
+        return True
+    except Exception as e:
+        logger.warning(f"⚠️  激活 LINE 失敗: {e}")
+        return False
+    finally:
+        # 盡力切回原來的 app
+        if activated and current_app and current_app not in ("LINE", ""):
+            try:
+                subprocess.run(
+                    ["osascript", "-e", f'tell application "{current_app}" to activate'],
+                    capture_output=True, timeout=2,
+                )
+                logger.debug(f"已切回: {current_app}")
+            except Exception as e:
+                logger.debug(f"切回 {current_app} 失敗: {e}")
 
 
 def detect_qrcodes(frame, save_debug=False):
@@ -280,31 +384,252 @@ def detect_qrcodes(frame, save_debug=False):
     return all_urls
 
 
+BROWSER_NAMES = [
+    "Dia", "Google Chrome", "Chrome", "Safari", "Firefox",
+    "Arc", "Brave Browser", "Microsoft Edge", "Opera", "Vivaldi",
+]
+
+# 視窗標題關鍵字，用來辨識含有目標 URL 的視窗
+PIONEX_TITLE_KEYWORDS = ["派網", "pionex", "紅包", "red-packet", "red packet"]
+
+
+def get_browser_window_screenshot(target_url=None):
+    """截取瀏覽器視窗畫面（直接截取指定視窗，即使被遮住也能截取）。
+    回傳 (影像, bounds字典, app名稱) 或 (None, None, None)"""
+    options = Quartz.kCGWindowListOptionAll
+    window_list = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID)
+
+    priority = []
+    fallback = []
+
+    for window in window_list:
+        owner = window.get("kCGWindowOwnerName", "")
+        if not any(b.lower() in owner.lower() for b in BROWSER_NAMES):
+            continue
+        bounds = window.get("kCGWindowBounds", {})
+        width = bounds.get("Width", 0)
+        height = bounds.get("Height", 0)
+        if width < 300 or height < 200:
+            continue
+        title = window.get("kCGWindowName", "").lower()
+        wid = window.get("kCGWindowNumber", 0)
+        is_target = target_url and any(kw in title for kw in PIONEX_TITLE_KEYWORDS)
+        (priority if is_target else fallback).append((width * height, bounds, owner, title, wid))
+
+    candidates = sorted(priority, reverse=True) + sorted(fallback, reverse=True)
+    if not candidates:
+        return None, None, None
+
+    for _, bounds, owner, title, wid in candidates:
+        img = _capture_window_by_id(wid)
+        if img is not None:
+            logger.info(f"   🪟 瀏覽器視窗: {owner} 「{title[:30]}」 ({int(bounds.get('Width',0))}x{int(bounds.get('Height',0))})")
+            return img, bounds, owner
+
+    return None, None, None
+
+
+def get_display_scale_factor():
+    """偵測顯示器縮放比例（一般螢幕=1，Retina=2）"""
+    _, scale = _take_fullscreen()
+    return scale
+
+
+def find_template_multiscale(screenshot, template_path, threshold=0.65, scales=None):
+    """多尺度模板比對，回傳 (match_x, match_y, confidence) 或 None。
+    座標為 screenshot 內的物理像素位置（按鈕中心）。"""
+    template = cv2.imread(template_path)
+    if template is None or screenshot is None:
+        return None
+
+    if scales is None:
+        # 0.5 ~ 1.5，每隔 0.1 一個尺度（11 個，加速比對）
+        scales = [round(0.5 + i * 0.1, 2) for i in range(11)]
+
+    gray_screen = cv2.cvtColor(screenshot, cv2.COLOR_BGR2GRAY)
+    gray_tmpl_orig = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
+
+    best_val = 0
+    best_pos = None
+
+    for scale in scales:
+        if scale != 1.0:
+            new_w = int(gray_tmpl_orig.shape[1] * scale)
+            new_h = int(gray_tmpl_orig.shape[0] * scale)
+            if new_w < 10 or new_h < 10:
+                continue
+            gray_tmpl = cv2.resize(gray_tmpl_orig, (new_w, new_h))
+        else:
+            gray_tmpl = gray_tmpl_orig
+
+        if gray_tmpl.shape[0] > gray_screen.shape[0] or gray_tmpl.shape[1] > gray_screen.shape[1]:
+            continue
+
+        result = cv2.matchTemplate(gray_screen, gray_tmpl, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(result)
+
+        logger.debug(f"尺度 {scale:.2f}: 信心度 {max_val:.3f} 位置 {max_loc}")
+
+        if max_val > best_val:
+            best_val = max_val
+            h, w = gray_tmpl.shape[:2]
+            best_pos = (max_loc[0] + w // 2, max_loc[1] + h // 2, max_val)
+
+    if best_val >= threshold:
+        logger.info(f"   ✅ 模板比對成功：信心度 {best_val:.3f}")
+        return best_pos
+
+    logger.info(f"   ❌ 模板比對失敗：最高信心度 {best_val:.3f}（門檻 {threshold}）")
+    return None
+
+
+def click_in_browser_window(win_x, win_y, bounds, scale_factor, browser_name="Dia"):
+    """在瀏覽器視窗內的物理座標換算為螢幕邏輯座標，用 CGEvent 點擊（比 osascript 更可靠）"""
+    # 先確保瀏覽器在最前面
+    try:
+        subprocess.run(
+            ['osascript', '-e', f'tell application "{browser_name}" to activate'],
+            timeout=3, capture_output=True
+        )
+        time.sleep(0.3)
+    except Exception:
+        pass
+
+    log_x = int(bounds.get("X", 0) + win_x / scale_factor)
+    log_y = int(bounds.get("Y", 0) + win_y / scale_factor)
+    logger.info(f"   🖱️  點擊：視窗物理({win_x},{win_y}) → 螢幕邏輯({log_x},{log_y})")
+
+    move = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (log_x, log_y), Quartz.kCGMouseButtonLeft)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, move)
+    time.sleep(0.05)
+    down = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDown, (log_x, log_y), Quartz.kCGMouseButtonLeft)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+    time.sleep(0.05)
+    up = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseUp, (log_x, log_y), Quartz.kCGMouseButtonLeft)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+
+
+def save_debug_screenshot(screenshot, label, template_path=None, match_pos=None):
+    """儲存除錯截圖，可選標記比對位置"""
+    try:
+        debug_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug_screenshots")
+        os.makedirs(debug_dir, exist_ok=True)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = os.path.join(debug_dir, f"autoclick_{label}_{timestamp}.png")
+
+        annotated = screenshot.copy()
+        if match_pos and template_path:
+            tmpl = cv2.imread(template_path)
+            if tmpl is not None:
+                h, w = tmpl.shape[:2]
+                cx, cy = match_pos[0], match_pos[1]
+                cv2.rectangle(annotated, (cx - w // 2, cy - h // 2), (cx + w // 2, cy + h // 2), (0, 255, 0), 3)
+                cv2.circle(annotated, (cx, cy), 8, (0, 0, 255), -1)
+
+        # 縮小到一半方便查看
+        small = cv2.resize(annotated, (annotated.shape[1] // 2, annotated.shape[0] // 2))
+        cv2.imwrite(out_path, small)
+        logger.info(f"   💾 除錯截圖: {os.path.basename(out_path)}")
+    except Exception as e:
+        logger.debug(f"儲存除錯截圖失敗: {e}")
+
+
+def auto_click_pionex_buttons(target_url=""):
+    """開啟瀏覽器後自動點擊「立即領取紅包」和「開」按鈕"""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    template_claim = os.path.join(script_dir, "templates", "btn_claim.png")
+    template_open = os.path.join(script_dir, "templates", "btn_open.png")
+
+    if not os.path.exists(template_claim) or not os.path.exists(template_open):
+        logger.warning("⚠️  找不到按鈕模板圖片 (templates/)，跳過自動點擊")
+        return
+
+    scale = get_display_scale_factor()
+    logger.info(f"📺 顯示縮放: {scale}x")
+    logger.info(f"⏳ 等待紅包頁面載入 ({AUTOCLICK_PAGE_LOAD_WAIT}秒)...")
+    time.sleep(AUTOCLICK_PAGE_LOAD_WAIT)
+
+    # 第一步：點擊「立即領取紅包」
+    claimed = False
+    for attempt in range(AUTOCLICK_MAX_RETRIES):
+        win_img, bounds, browser_name = get_browser_window_screenshot(target_url)
+        if win_img is None:
+            logger.debug(f"   第 {attempt + 1} 次：找不到瀏覽器視窗")
+            time.sleep(AUTOCLICK_RETRY_INTERVAL)
+            continue
+
+        match = find_template_multiscale(win_img, template_claim, scales=[0.7, 0.8, 0.9, 1.0, 1.1, 1.2])
+        if match:
+            save_debug_screenshot(win_img, "claim_found", template_claim, match)
+            logger.info(f"✅ 在 {browser_name} 找到「立即領取紅包」按鈕，正在點擊...")
+            click_in_browser_window(match[0], match[1], bounds, scale, browser_name)
+            claimed = True
+            break
+
+        if attempt == 0:
+            save_debug_screenshot(win_img, "claim_notfound")
+        logger.info(f"   第 {attempt + 1} 次未找到「立即領取紅包」（頁面可能仍在載入）")
+        time.sleep(AUTOCLICK_RETRY_INTERVAL)
+
+    if not claimed:
+        logger.warning("⚠️  未找到「立即領取紅包」按鈕，停止自動領取")
+        return
+
+    # 第二步：等待彈窗出現後點擊「開」
+    logger.info(f"⏳ 等待「開」按鈕出現 ({AUTOCLICK_AFTER_CLAIM_WAIT}秒)...")
+    time.sleep(AUTOCLICK_AFTER_CLAIM_WAIT)
+
+    for attempt in range(AUTOCLICK_MAX_RETRIES):
+        win_img, bounds, browser_name = get_browser_window_screenshot(target_url)
+        if win_img is None:
+            time.sleep(AUTOCLICK_RETRY_INTERVAL)
+            continue
+
+        match = find_template_multiscale(win_img, template_open, scales=[0.8, 0.9, 1.0, 1.1, 1.2])
+        if match:
+            save_debug_screenshot(win_img, "open_found", template_open, match)
+            logger.info(f"✅ 在 {browser_name} 找到「開」按鈕，正在點擊...")
+            click_in_browser_window(match[0], match[1], bounds, scale, browser_name)
+            logger.info("🎉 紅包已自動領取完成！")
+            return
+
+        if attempt == 0:
+            save_debug_screenshot(win_img, "open_notfound")
+        logger.info(f"   第 {attempt + 1} 次未找到「開」按鈕")
+        time.sleep(AUTOCLICK_RETRY_INTERVAL)
+
+    logger.warning("⚠️  未找到「開」按鈕")
+
+
 def start_monitor():
     previous_urls = set()
     processed_urls = set()
     logger.info("\n" + "=" * 50)
-    logger.info("🚀 LINE QR Code 自動偵測監控已啟動 (v2.5)")
+    logger.info("🚀 LINE QR Code 自動偵測監控已啟動 (v2.6)")
     logger.info(f"� 日誌檔案: {log_file}")
     logger.info("�📍 已自動處理 Retina 螢幕解析度")
     logger.info("🔧 使用多種影像前處理方法提高辨識率")
     logger.info("⚡ 每 0.5 秒檢查一次,快速反應")
+    if args.refresh_interval > 0:
+        logger.info(f"🔄 每 {args.refresh_interval} 秒自動激活 LINE 刷新訊息")
+    else:
+        logger.info("⚠️  已停用自動刷新 LINE (LINE 需在前台才能更新訊息)")
     if args.run_duration > 0:
         logger.info(f"⏱️  設定運行時間限制: {args.run_duration} 秒")
     logger.info("⏱️  截圖超時設定: 3 秒")
-    logger.info("⚠️  注意:LINE 視窗需在前台才能更新聊天內容")
     logger.info("=" * 50 + "\n")
 
     check_count = 0
-    start_time = time.time()
+    start_time = time.monotonic()
     last_status_time = start_time
+    last_refresh_time = start_time - args.refresh_interval  # 啟動時立即刷新一次
     save_debug_next = True  # 第一次儲存調試影像
     consecutive_failures = 0  # 連續失敗次數
 
     try:
         while True:
             check_count += 1
-            current_time = time.time()
+            current_time = time.monotonic()
 
             # 每 10 秒輸出一次狀態
             if current_time - last_status_time >= 10:
@@ -314,6 +639,11 @@ def start_monitor():
                 if consecutive_failures > 0:
                     logger.warning(f"⚠️  連續 {consecutive_failures} 次無法截取視窗")
                 last_status_time = current_time
+
+            # 定期激活 LINE 以刷新訊息（解決 LINE 在背景時訊息卡住問題）
+            if args.refresh_interval > 0 and current_time - last_refresh_time >= args.refresh_interval:
+                activate_line_for_refresh()
+                last_refresh_time = time.monotonic()
 
             frames = get_line_window_image()
             if frames is not None:
@@ -341,14 +671,28 @@ def start_monitor():
                         f'display notification "{notification_message}" with title "{notification_title}"'
                     ], capture_output=True)
                     
-                    # 使用 Zen Browser 開啟連結
-                    try:
-                        subprocess.run(['open', '-a', 'Zen', url], check=True)
-                        logger.info(f"✅ 已在 Zen Browser 開啟: {url}")
-                    except subprocess.CalledProcessError:
-                        # 如果 Zen Browser 無法開啟，使用系統預設瀏覽器
-                        logger.warning("⚠️  Zen Browser 無法開啟，使用系統預設瀏覽器")
-                        webbrowser.open(url)
+                    # 使用系統預設瀏覽器開啟連結（優先嘗試 Zen，失敗則用預設）
+                    opened = False
+                    for browser_app in ["Dia", None]:
+                        try:
+                            if browser_app:
+                                subprocess.run(['open', '-a', browser_app, url], check=True, capture_output=True)
+                                logger.info(f"✅ 已在 {browser_app} 開啟: {url}")
+                            else:
+                                webbrowser.open(url)
+                                logger.info(f"✅ 已用系統預設瀏覽器開啟: {url}")
+                            opened = True
+                            break
+                        except (subprocess.CalledProcessError, FileNotFoundError):
+                            if browser_app:
+                                logger.debug(f"⚠️  {browser_app} 無法使用，改用系統預設瀏覽器")
+                    if opened:
+                        # 在背景執行緒自動點擊紅包按鈕，不阻塞監控迴圈
+                        threading.Thread(
+                            target=auto_click_pionex_buttons,
+                            args=(url,),
+                            daemon=True,
+                        ).start()
                     processed_urls.add(url)
 
                 previous_urls = current_urls
@@ -360,7 +704,7 @@ def start_monitor():
 
             # 檢查運行時間
             if args.run_duration > 0:
-                elapsed_time = time.time() - start_time
+                elapsed_time = time.monotonic() - start_time
                 if elapsed_time >= args.run_duration:
                     logger.info(
                         f"🛑 已達到運行時間限制 ({args.run_duration} 秒),準備重啟..."
@@ -380,12 +724,12 @@ def start_monitor():
 
 
 if __name__ == "__main__":
-    # 自動重啟模式：每 30 分鐘重啟一次
-    RESTART_INTERVAL = 1800  # 30 分鐘 = 1800 秒
+    # 自動重啟模式：每 MONITOR_RESTART_INTERVAL 秒重啟一次
+    RESTART_INTERVAL = MONITOR_RESTART_INTERVAL
     
     # 如果沒有指定 run-duration，則使用自動重啟模式
     if args.run_duration == 0:
-        logger.info("🔄 啟用自動重啟模式：每 30 分鐘重啟一次")
+        logger.info(f"🔄 啟用自動重啟模式：每 {MONITOR_RESTART_INTERVAL // 60} 分鐘重啟一次")
         restart_count = 0
         
         while True:
