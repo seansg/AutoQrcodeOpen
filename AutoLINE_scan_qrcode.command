@@ -17,7 +17,7 @@ from datetime import datetime
 # ────────────────────────────────────────────
 # 自動點擊紅包設定（可自行調整）
 # ────────────────────────────────────────────
-AUTOCLICK_PAGE_LOAD_WAIT   = 0.25   # 開啟瀏覽器後等待頁面載入的秒數
+AUTOCLICK_PAGE_LOAD_WAIT   = 2.0   # 開啟瀏覽器後等待頁面載入的秒數
 AUTOCLICK_AFTER_CLAIM_WAIT = 0.8   # 點完「立即領取紅包」後等待「開」按鈕出現的秒數
 AUTOCLICK_RETRY_INTERVAL   = 0.2   # 找不到按鈕時每次重試的間隔秒數
 AUTOCLICK_MAX_RETRIES      = 10    # 每個按鈕最多重試次數
@@ -237,7 +237,8 @@ def _capture_window_by_id(window_id):
 
 
 def get_line_window_image():
-    """截取 LINE 視窗畫面（直接截取指定視窗，即使被遮住也能截取）"""
+    """截取 LINE 視窗畫面（直接截取指定視窗，即使被遮住也能截取）
+    回傳 list of (frame, window_id, bounds) 或 None"""
     try:
         options = Quartz.kCGWindowListOptionAll
         window_list = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID)
@@ -251,6 +252,7 @@ def get_line_window_image():
                     line_windows.append({
                         "window_id": window.get("kCGWindowNumber", 0),
                         "name": window.get("kCGWindowName", ""),
+                        "bounds": bounds,
                     })
 
         if not line_windows:
@@ -261,7 +263,7 @@ def get_line_window_image():
             logger.debug(f"掃描 LINE 視窗: {window_info['name']}")
             frame = _capture_window_by_id(window_info["window_id"])
             if frame is not None:
-                all_frames.append(frame)
+                all_frames.append((frame, window_info["window_id"], window_info["bounds"]))
 
         return all_frames if all_frames else None
 
@@ -290,56 +292,354 @@ def preprocess_image(frame):
     return processed_frames
 
 
-def activate_line_for_refresh():
-    """短暫將 LINE 帶到前台以刷新訊息，完成後切回原來的 app。
-    
-    如果 LINE 已在前台，直接返回 True 不做任何切換。
-    返回 True 表示 LINE 已被帶到前台（或本來就在前台），False 表示失敗。
-    """
+def start_caffeinate():
+    """啟動 caffeinate 防止系統與螢幕進入睡眠模式"""
     try:
-        # 取得目前前台 app
-        result = subprocess.run(
-            [
-                "osascript", "-e",
-                'tell application "System Events" to name of first application process whose frontmost is true',
-            ],
-            capture_output=True, text=True, timeout=2,
-        )
-        current_app = result.stdout.strip()
-
-        # 如果 LINE 已在前台，直接回傳
-        if current_app == "LINE":
-            return True
-
-        logger.info(f"🔄 短暫激活 LINE 以刷新訊息 (當前前台: {current_app or '未知'})")
+        pid = os.getpid()
+        subprocess.Popen(['caffeinate', '-dim', '-w', str(pid)])
+        logger.info('⚡ 已啟動 caffeinate 防止系統與螢幕進入睡眠模式')
     except Exception as e:
-        logger.debug(f"取得前台 app 失敗: {e}")
-        current_app = ""
+        logger.warning(f'⚠️  啟動 caffeinate 失敗: {e}')
 
-    activated = False
+
+_last_idle_query_time = 0.0
+_cached_idle_time = 0.0
+
+def get_system_idle_time(force=False):
+    """取得 macOS 系統閒置時間（秒），使用快取優化以降低 CPU 使用率"""
+    global _last_idle_query_time, _cached_idle_time
+    current_time = time.monotonic()
+    if not force and current_time - _last_idle_query_time < 5.0:
+        return _cached_idle_time
     try:
-        subprocess.run(
-            ["osascript", "-e", 'tell application "LINE" to activate'],
-            capture_output=True, timeout=3,
-        )
-        activated = True
-        # 等待 LINE 載入新訊息
-        time.sleep(1.5)
+        cmd = "ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {print $NF/1000000000; exit}'"
+        result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=2)
+        idle_time = float(result.stdout.strip())
+        _cached_idle_time = idle_time
+        _last_idle_query_time = current_time
+        return idle_time
+    except Exception:
+        return 0.0
+
+
+def is_line_window_match(window, exclude_main=False):
+    """判斷視窗是否為 LINE 的主視窗或聊天視窗，排除圖片檢視器與小型彈出元件"""
+    owner = window.get('kCGWindowOwnerName', '')
+    if 'LINE' not in owner:
+        return False
+    bounds = window.get('kCGWindowBounds', {})
+    w = bounds.get('Width', 0)
+    h = bounds.get('Height', 0)
+    title = window.get('kCGWindowName', '')
+    if 300 < w < 500 and h > 300:
+        if exclude_main:
+            if not title or title == 'LINE':
+                return False
+        return True
+    return False
+
+
+def click_and_scroll_line_window(window):
+    """結合點擊標題列與滾動對話框至底部，僅需移動與還原一次滑鼠"""
+    if not window:
+        return
+    bounds = window.get('kCGWindowBounds', {})
+    title = window.get('kCGWindowName', '')
+    if not bounds:
+        return
+
+    try:
+        current_event = Quartz.CGEventCreate(None)
+        current_pos = Quartz.CGEventGetLocation(current_event)
+
+        win_x = bounds.get('X', 0)
+        win_y = bounds.get('Y', 0)
+        win_w = bounds.get('Width', 0)
+        win_h = bounds.get('Height', 0)
+
+        if title:
+            logger.info(f"⬆️  將視窗「{title}」升至最上層以防遮擋 (不激活 LINE，保持未讀)")
+            try:
+                escaped_title = title.replace('"', '\\"')
+                cmd_raise = f'tell application "System Events" to tell process "LINE" to perform action "AXRaise" of window "{escaped_title}"'
+                subprocess.run(['osascript', '-e', cmd_raise], check=True, timeout=2)
+                time.sleep(0.05)
+            except Exception as ae:
+                logger.debug(f"AppleScript 提升視窗失敗: {ae}")
+
+        center_x = int(win_x + win_w / 2)
+        center_y = int(win_y + win_h / 2)
+
+        logger.info(f"🖱️  模擬滾輪向下捲動以確保對話到最底部 (Hover 滾動)：螢幕邏輯({center_x},{center_y})")
+
+        # Move to center
+        move_to_center = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (center_x, center_y), Quartz.kCGMouseButtonLeft)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, move_to_center)
+        time.sleep(0.05)
+
+        # Scroll DOWN 15 times
+        scroll_delta = -30
+        for _ in range(15):
+            scroll = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitLine, 1, scroll_delta)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, scroll)
+            time.sleep(0.03)
+
+        time.sleep(0.05)
+
+        # Restore mouse
+        restore = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (current_pos.x, current_pos.y), Quartz.kCGMouseButtonLeft)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, restore)
+    except Exception as e:
+        logger.warning(f"⚠️  結合提升與滾動操作失敗: {e}")
+
+
+def activate_line_for_refresh():
+    """透過模擬背景滑鼠懸停與滾動來刷新背景 LINE 訊息，不點擊、不激活且不置頂以防已讀"""
+    options = Quartz.kCGWindowListOptionAll
+    window_list = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID)
+    chat_windows = []
+    for window in window_list:
+        if is_line_window_match(window, exclude_main=True):
+            chat_windows.append(window)
+
+    if not chat_windows:
+        return False
+
+    try:
+        current_event = Quartz.CGEventCreate(None)
+        current_pos = Quartz.CGEventGetLocation(current_event)
+
+        for window in chat_windows:
+            bounds = window.get('kCGWindowBounds', {})
+            title = window.get('kCGWindowName', '')
+            if not bounds:
+                continue
+
+            win_x = bounds.get('X', 0)
+            win_y = bounds.get('Y', 0)
+            win_w = bounds.get('Width', 0)
+            win_h = bounds.get('Height', 0)
+
+            center_x = int(win_x + win_w / 2)
+            center_y = int(win_y + win_h / 2)
+
+            logger.info(f"🖱️  Hover 滾動刷新背景 LINE 視窗 「{title}」 (不點擊以保持未讀)：螢幕邏輯({center_x},{center_y})")
+
+            # Move mouse
+            move = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (center_x, center_y), Quartz.kCGMouseButtonLeft)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, move)
+            time.sleep(0.03)
+
+            # Scroll
+            scroll_delta = -10
+            for _ in range(5):
+                scroll = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitLine, 1, scroll_delta)
+                Quartz.CGEventPost(Quartz.kCGHIDEventTap, scroll)
+                time.sleep(0.02)
+
+            time.sleep(0.03)
+
+        # Restore mouse
+        restore = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (current_pos.x, current_pos.y), Quartz.kCGMouseButtonLeft)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, restore)
         return True
     except Exception as e:
-        logger.warning(f"⚠️  激活 LINE 失敗: {e}")
+        logger.debug(f"懸停與滾動刷新失敗: {e}")
         return False
-    finally:
-        # 盡力切回原來的 app
-        if activated and current_app and current_app not in ("LINE", ""):
-            try:
-                subprocess.run(
-                    ["osascript", "-e", f'tell application "{current_app}" to activate'],
-                    capture_output=True, timeout=2,
-                )
-                logger.debug(f"已切回: {current_app}")
-            except Exception as e:
-                logger.debug(f"切回 {current_app} 失敗: {e}")
+
+
+# 載入 Vision framework（macOS 原生 OCR）
+try:
+    import objc as _objc
+    _objc.loadBundle('Vision', bundle_path='/System/Library/Frameworks/Vision.framework', module_globals=globals())
+    _VISION_AVAILABLE = True
+    logger.info("✅ Vision OCR 已載入")
+except Exception as e:
+    _VISION_AVAILABLE = False
+    logger.warning(f"⚠️  Vision OCR 無法載入: {e}")
+
+
+def detect_text_links(window_id, bounds):
+    """用 Vision OCR 偵測 LINE 視窗中的 Pionex 文字連結，回傳 (url_text, click_x, click_y) 列表。
+    click_x/click_y 為螢幕邏輯座標。"""
+    if not _VISION_AVAILABLE:
+        return []
+
+    try:
+        img_ref = Quartz.CGWindowListCreateImage(
+            Quartz.CGRectNull,
+            Quartz.kCGWindowListOptionIncludingWindow,
+            window_id,
+            Quartz.kCGWindowImageBoundsIgnoreFraming,
+        )
+        if img_ref is None:
+            logger.info(f"   ❌ OCR 截圖失敗 (wid={window_id})")
+            return []
+
+        width = Quartz.CGImageGetWidth(img_ref)
+        height = Quartz.CGImageGetHeight(img_ref)
+        if width < 10 or height < 10:
+            return []
+
+        request = VNRecognizeTextRequest.alloc().init()
+        request.setRecognitionLevel_(1)  # accurate
+        request.setRecognitionLanguages_(['en', 'zh-Hant'])
+
+        handler = VNImageRequestHandler.alloc().initWithCGImage_options_(img_ref, None)
+        success = handler.performRequests_error_([request], None)
+        if not success:
+            logger.info(f"   ❌ OCR 辨識失敗 (wid={window_id})")
+            return []
+
+        results = request.results()
+        if not results:
+            logger.info(f"   ⚪ OCR 無文字結果 (wid={window_id})")
+            return []
+
+        found_links = []
+        win_x = bounds.get("X", 0)
+        win_y = bounds.get("Y", 0)
+        win_w = bounds.get("Width", 0)
+        win_h = bounds.get("Height", 0)
+
+        logger.info(f"   🔍 OCR 掃描: \"{window_id}\"")
+        for obs in results:
+            text = obs.topCandidates_(1)[0].string()
+            
+            text_clean = text.replace(" ", "").lower()
+            
+            is_match = False
+            pionex_variations = ['pionex', '10nex', 'plonex', 'pioncx', 'ploncx']
+            if any(var in text_clean for var in pionex_variations):
+                if 'link.pionex' in text_clean or any(ext in text_clean for ext in ['.com/', '.cc/', '.sg/', '/t/']):
+                    is_match = True
+                elif text_clean.startswith('http') and '/' in text_clean:
+                    is_match = True
+            # 直接匹配含 redPacketToken 的文字（即使 pionex 被 OCR 誤讀）
+            if not is_match and 'redpackettoken=' in text_clean:
+                is_match = True
+
+            if is_match:
+                bbox = obs.boundingBox()
+                cx = win_x + (bbox.origin.x + bbox.size.width / 2) * win_w
+                cy = win_y + (1 - bbox.origin.y - bbox.size.height / 2) * win_h
+                logger.info(f"   🎯 OCR 連結: \"{text[:60]}\" → 螢幕({int(cx)},{int(cy)})")
+                found_links.append((text, int(cx), int(cy), bbox.origin.y))
+
+        if found_links:
+            found_links.sort(key=lambda x: x[3])  # sort by vision_y ascending
+            text, cx, cy, _ = found_links[0]
+            return [(text, cx, cy)]
+        return []
+    except Exception as e:
+        logger.info(f"   ❌ OCR 例外: {e}")
+        return []
+
+
+def extract_pionex_url(ocr_text):
+    """從 OCR 辨識的文字中提取 Pionex 紅包連結，回傳正規化 URL 或 None。
+    OCR 可能帶空格或辨識錯誤，用 regex 提取 redPacketToken 後重組 URL。"""
+    import re
+    import urllib.parse
+    text = ocr_text.replace(" ", "")
+    # 嘗試提取 redPacketToken
+    m = re.search(r'redPacketToken=([A-Za-z0-9]+)', text)
+    if not m:
+        return None
+    token = m.group(1)
+    # 嘗試提取 referral
+    r = re.search(r'referral=([A-Za-z0-9_]+)', text)
+    referral = r.group(1) if r else ""
+    # 重組標準 URL
+    inner = f"https://www.pionex.com/zh-TW/red-packet"
+    params = {"url": inner, "page": "RedPacket", "redPacketToken": token}
+    if referral:
+        params["referral"] = referral
+    url = "https://link.pionex.com/?" + urllib.parse.urlencode(params)
+    return url
+
+
+def click_link_in_line(link_x, link_y, window_id=None):
+    """在 LINE 視窗中點擊文字連結（螢幕邏輯座標）"""
+    try:
+        if window_id:
+            img_ref = Quartz.CGWindowListCreateImage(
+                Quartz.CGRectNull,
+                Quartz.kCGWindowListOptionIncludingWindow,
+                window_id,
+                Quartz.kCGWindowImageBoundsIgnoreFraming,
+            )
+            if img_ref:
+                w = Quartz.CGImageGetWidth(img_ref)
+                h = Quartz.CGImageGetHeight(img_ref)
+                bpr = Quartz.CGImageGetBytesPerRow(img_ref)
+                provider = Quartz.CGImageGetDataProvider(img_ref)
+                raw = Quartz.CGDataProviderCopyData(provider)
+                import numpy as np
+                arr = np.frombuffer(raw, dtype=np.uint8).reshape((h, bpr))
+                arr = arr[:, :w*4].reshape((h, w, 4))[:, :, :3].copy()
+                options_q = Quartz.kCGWindowListOptionIncludingWindow
+                winfo = Quartz.CGWindowListCopyWindowInfo(options_q, window_id)
+                if winfo and len(winfo) > 0:
+                    bounds = winfo[0].get("kCGWindowBounds", {})
+                    win_x = bounds.get("X", 0)
+                    win_y = bounds.get("Y", 0)
+                    mark_x = int((link_x - win_x) * 2)
+                    mark_y = int((link_y - win_y) * 2)
+                    import cv2
+                    cv2.circle(arr, (mark_x, mark_y), 20, (0, 0, 255), 3)
+                    cv2.line(arr, (mark_x-30, mark_y), (mark_x+30, mark_y), (0, 0, 255), 2)
+                    cv2.line(arr, (mark_x, mark_y-30), (mark_x, mark_y+30), (0, 0, 255), 2)
+                    debug_path = os.path.join(logs_dir, "debug_click_position.png")
+                    cv2.imwrite(debug_path, arr)
+                    logger.info(f"   💾 debug 截圖已存: {debug_path}")
+    except Exception as e:
+        logger.debug(f"debug 截圖失敗: {e}")
+
+    try:
+        subprocess.run(
+            ['osascript', '-e', 'tell application "LINE" to activate'],
+            timeout=3, capture_output=True
+        )
+        time.sleep(0.5)
+    except Exception:
+        pass
+
+    logger.info(f"   🖱️  點擊 LINE 連結：螢幕邏輯({link_x},{link_y})")
+    
+    move = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (link_x, link_y), Quartz.kCGMouseButtonLeft)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, move)
+    time.sleep(0.1)
+    
+    down = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDown, (link_x, link_y), Quartz.kCGMouseButtonLeft)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
+    time.sleep(0.05)
+    
+    up = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseUp, (link_x, link_y), Quartz.kCGMouseButtonLeft)
+    Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+
+
+PROCESSED_URLS_FILE = os.path.join(script_dir, "processed_urls.txt")
+
+def load_processed_urls():
+    urls = set()
+    if os.path.exists(PROCESSED_URLS_FILE):
+        try:
+            with open(PROCESSED_URLS_FILE, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        urls.add(line)
+        except Exception as e:
+            logger.warning(f"⚠️  載入已處理連結記錄失敗: {e}")
+    return urls
+
+def save_processed_url(url):
+    try:
+        with open(PROCESSED_URLS_FILE, "a", encoding="utf-8") as f:
+            f.write(url + "\n")
+    except Exception as e:
+        logger.warning(f"⚠️  儲存已處理連結記錄失敗: {e}")
 
 
 def detect_qrcodes(frame, save_debug=False):
@@ -435,7 +735,7 @@ def get_display_scale_factor():
     return scale
 
 
-def find_template_multiscale(screenshot, template_path, threshold=0.65, scales=None):
+def find_template_multiscale(screenshot, template_path, threshold=0.80, scales=None):
     """多尺度模板比對，回傳 (match_x, match_y, confidence) 或 None。
     座標為 screenshot 內的物理像素位置（按鈕中心）。"""
     template = cv2.imread(template_path)
@@ -485,6 +785,14 @@ def find_template_multiscale(screenshot, template_path, threshold=0.65, scales=N
 
 def click_in_browser_window(win_x, win_y, bounds, scale_factor, browser_name="Dia"):
     """在瀏覽器視窗內的物理座標換算為螢幕邏輯座標，用 CGEvent 點擊（比 osascript 更可靠）"""
+    # 確保點擊時使用者已經閒置 >= 3.0 秒
+    while True:
+        realtime_idle = get_system_idle_time(force=True)
+        if realtime_idle >= 3.0:
+            break
+        logger.info(f"⏳ 準備點擊瀏覽器按鈕，但偵測到使用者活躍 (閒置 {realtime_idle:.1f} 秒 < 3.0 秒)，等待中...")
+        time.sleep(0.5)
+
     # 先確保瀏覽器在最前面
     try:
         subprocess.run(
@@ -603,11 +911,11 @@ def auto_click_pionex_buttons(target_url=""):
 
 def start_monitor():
     previous_urls = set()
-    processed_urls = set()
+    processed_urls = load_processed_urls()
     logger.info("\n" + "=" * 50)
     logger.info("🚀 LINE QR Code 自動偵測監控已啟動 (v2.6)")
-    logger.info(f"� 日誌檔案: {log_file}")
-    logger.info("�📍 已自動處理 Retina 螢幕解析度")
+    logger.info(f" 日誌檔案: {log_file}")
+    logger.info("📍 已自動處理 Retina 螢幕解析度")
     logger.info("🔧 使用多種影像前處理方法提高辨識率")
     logger.info("⚡ 每 0.5 秒檢查一次,快速反應")
     if args.refresh_interval > 0:
@@ -641,9 +949,16 @@ def start_monitor():
                 last_status_time = current_time
 
             # 定期激活 LINE 以刷新訊息（解決 LINE 在背景時訊息卡住問題）
-            if args.refresh_interval > 0 and current_time - last_refresh_time >= args.refresh_interval:
-                activate_line_for_refresh()
-                last_refresh_time = time.monotonic()
+            if args.refresh_interval > 0:
+                idle_time = get_system_idle_time()
+                is_idle_state = idle_time > 10.0
+                if is_idle_state:
+                    if current_time - last_refresh_time >= args.refresh_interval:
+                        activate_line_for_refresh()
+                        last_refresh_time = time.monotonic()
+                else:
+                    # 使用者活躍中，暫停背景刷新並重置計時器，等使用者閒置後重新計算間隔
+                    last_refresh_time = current_time
 
             frames = get_line_window_image()
             if frames is not None:
@@ -651,10 +966,18 @@ def start_monitor():
                 
                 # 處理所有視窗的截圖
                 current_urls = set()
-                for frame in frames:
+                for frame, window_id, bounds in frames:
                     # 使用增強的 QR code 偵測
                     urls = detect_qrcodes(frame, save_debug=save_debug_next)
                     current_urls.update(urls)
+
+                    # OCR 偵測文字連結
+                    text_links = detect_text_links(window_id, bounds)
+                    for ocr_text, cx, cy in text_links:
+                        pionex_url = extract_pionex_url(ocr_text)
+                        if pionex_url:
+                            logger.info(f"🔗 OCR 偵測到 Pionex 連結: {pionex_url}")
+                            current_urls.add(pionex_url)
                     
                 save_debug_next = False  # 只儲存第一次的調試影像
 
@@ -724,6 +1047,9 @@ def start_monitor():
 
 
 if __name__ == "__main__":
+    # 啟動 caffeinate 防止睡眠
+    start_caffeinate()
+
     # 自動重啟模式：每 MONITOR_RESTART_INTERVAL 秒重啟一次
     RESTART_INTERVAL = MONITOR_RESTART_INTERVAL
     
