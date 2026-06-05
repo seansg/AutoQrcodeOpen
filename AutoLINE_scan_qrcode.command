@@ -17,7 +17,7 @@ from datetime import datetime
 # ────────────────────────────────────────────
 # 自動點擊紅包設定（可自行調整）
 # ────────────────────────────────────────────
-AUTOCLICK_PAGE_LOAD_WAIT   = 0.25   # 開啟瀏覽器後等待頁面載入的秒數
+AUTOCLICK_PAGE_LOAD_WAIT   = 1.0   # 開啟瀏覽器後等待頁面載入的秒數
 AUTOCLICK_AFTER_CLAIM_WAIT = 0.8   # 點完「立即領取紅包」後等待「開」按鈕出現的秒數
 AUTOCLICK_RETRY_INTERVAL   = 0.2   # 找不到按鈕時每次重試的間隔秒數
 AUTOCLICK_MAX_RETRIES      = 10    # 每個按鈕最多重試次數
@@ -41,8 +41,8 @@ parser.add_argument(
 parser.add_argument(
     "--keep-logs",
     type=int,
-    default=0,
-    help="保留最近 N 個日誌檔案 (預設: 0 = 保留全部)",
+    default=5,
+    help="保留最近 N 個日誌檔案 (預設: 5)",
 )
 parser.add_argument(
     "--run-duration",
@@ -53,8 +53,8 @@ parser.add_argument(
 parser.add_argument(
     "--refresh-interval",
     type=int,
-    default=30,
-    help="每 N 秒短暫激活 LINE 以刷新訊息 (預設: 30, 0 = 停用)",
+    default=10,
+    help="每 N 秒短暫激活 LINE 以刷新訊息 (預設: 10, 0 = 停用)",
 )
 args = parser.parse_args()
 
@@ -386,58 +386,28 @@ def extract_pionex_url(ocr_text):
 
 
 def activate_line_for_refresh():
-    """短暫將 LINE 帶到前台以刷新訊息，完成後切回原來的 app。
-    
-    如果 LINE 已在前台，直接返回 True 不做任何切換。
-    返回 True 表示 LINE 已被帶到前台（或本來就在前台），False 表示失敗。
-    """
+    """將 LINE 帶到前台並模擬微小滑鼠移動以強制刷新訊息。"""
     if _claiming_in_progress:
         logger.debug("正在領取紅包，跳過 LINE 刷新")
         return False
-    try:
-        # 取得目前前台 app
-        result = subprocess.run(
-            [
-                "osascript", "-e",
-                'tell application "System Events" to name of first application process whose frontmost is true',
-            ],
-            capture_output=True, text=True, timeout=2,
-        )
-        current_app = result.stdout.strip()
-
-        # 如果 LINE 已在前台，直接回傳
-        if current_app == "LINE":
-            return True
-
-        logger.info(f"🔄 短暫激活 LINE 以刷新訊息 (當前前台: {current_app or '未知'})")
-    except Exception as e:
-        logger.debug(f"取得前台 app 失敗: {e}")
-        current_app = ""
-
-    activated = False
     try:
         subprocess.run(
             ["osascript", "-e", 'tell application "LINE" to activate'],
             capture_output=True, timeout=3,
         )
-        activated = True
-        # 等待 LINE 載入新訊息
-        time.sleep(1.5)
+        time.sleep(0.1)
+        # 模擬滑鼠微移，強制 LINE 刷新訊息
+        pos = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+        move1 = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (pos.x + 1, pos.y), Quartz.kCGMouseButtonLeft)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, move1)
+        time.sleep(0.05)
+        move2 = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (pos.x, pos.y), Quartz.kCGMouseButtonLeft)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, move2)
+        logger.info("🔄 已激活 LINE 刷新訊息")
         return True
     except Exception as e:
         logger.warning(f"⚠️  激活 LINE 失敗: {e}")
         return False
-    finally:
-        # 盡力切回原來的 app
-        if activated and current_app and current_app not in ("LINE", ""):
-            try:
-                subprocess.run(
-                    ["osascript", "-e", f'tell application "{current_app}" to activate'],
-                    capture_output=True, timeout=2,
-                )
-                logger.debug(f"已切回: {current_app}")
-            except Exception as e:
-                logger.debug(f"切回 {current_app} 失敗: {e}")
 
 
 def detect_qrcodes(frame, save_debug=False):

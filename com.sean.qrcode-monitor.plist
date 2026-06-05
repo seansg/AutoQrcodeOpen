@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.sean.qrcode-monitor</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/sean/.asdf/installs/python/3.11.0/bin/python3</string>
+        <string>/Users/sean/Documents/side_project/AutoQrcodeOpen/AutoLINE_scan_qrcode.command</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/sean/Documents/side_project/AutoQrcodeOpen</string>
+    <key>KeepAlive</key>
+    <true/>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardOutPath</key>
+    <string>/Users/sean/Documents/side_project/AutoQrcodeOpen/logs/launchd_stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/sean/Documents/side_project/AutoQrcodeOpen/logs/launchd_stderr.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>DYLD_LIBRARY_PATH</key>
+        <string>/opt/homebrew/opt/zbar/lib</string>
+    </dict>
+</dict>
+</plist>
