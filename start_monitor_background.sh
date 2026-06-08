@@ -8,7 +8,7 @@ if ! [ -f "$PLIST" ]; then
     cp "$SOURCE" "$PLIST"
 fi
 
-# 先嘗試卸載（避免重複載入錯誤）
+# 先停止再啟動
 launchctl unload "$PLIST" 2>/dev/null
 launchctl load "$PLIST"
 

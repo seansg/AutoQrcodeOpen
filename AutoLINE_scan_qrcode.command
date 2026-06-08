@@ -744,6 +744,10 @@ def start_monitor():
                 # 找出新出現且從未處理過的 QR codes
                 new_urls = current_urls - processed_urls
                 for url in new_urls:
+                    # 記錄原始 URL 避免重複處理
+                    processed_urls.add(url)
+                    # 修正 pionexapp.com → pionex.com（前者是 app deep link，桌面瀏覽器會黑畫面）
+                    url = url.replace("pionexapp.com", "pionex.com")
                     logger.info(f"🎯 偵測到新連結: {url}")
                     
                     # 發送系統通知
@@ -776,7 +780,6 @@ def start_monitor():
                             args=(url,),
                             daemon=True,
                         ).start()
-                    processed_urls.add(url)
 
                 previous_urls = current_urls
             else:

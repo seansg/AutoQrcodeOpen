@@ -3,3 +3,4 @@ debug_screenshots/
 logs/
 *.log
 *.pid
+__pycache__
