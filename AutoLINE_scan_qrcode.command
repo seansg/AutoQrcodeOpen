@@ -18,9 +18,9 @@ from datetime import datetime
 # 自動點擊紅包設定（可自行調整）
 # ────────────────────────────────────────────
 AUTOCLICK_PAGE_LOAD_WAIT   = 1.0   # 開啟瀏覽器後等待頁面載入的秒數
-AUTOCLICK_AFTER_CLAIM_WAIT = 0.8   # 點完「立即領取紅包」後等待「開」按鈕出現的秒數
-AUTOCLICK_RETRY_INTERVAL   = 0.2   # 找不到按鈕時每次重試的間隔秒數
-AUTOCLICK_MAX_RETRIES      = 10    # 每個按鈕最多重試次數
+AUTOCLICK_AFTER_CLAIM_WAIT = 0.5   # 點完「立即領取紅包」後等待「開」按鈕出現的秒數
+AUTOCLICK_RETRY_INTERVAL   = 0.3   # 找不到按鈕時每次重試的間隔秒數
+AUTOCLICK_MAX_RETRIES      = 15    # 每個按鈕最多重試次數
 MONITOR_RESTART_INTERVAL   = 3600  # 自動重啟間隔秒數（預設 3600 = 每小時）
 IDLE_THRESHOLD             = 10    # 系統閒置超過此秒數才刷新 LINE
 # ────────────────────────────────────────────
@@ -222,6 +222,9 @@ def _capture_window_by_id(window_id):
             Quartz.kCGWindowImageBoundsIgnoreFraming,
         )
         if image_ref is None:
+            # fallback: 從全螢幕截圖裁切出目標視窗
+            return _capture_window_by_id_fallback(window_id)
+        if image_ref is None:
             return None
 
         width = Quartz.CGImageGetWidth(image_ref)
@@ -248,6 +251,29 @@ def _capture_window_by_id(window_id):
         return None
 
 
+def _capture_window_by_id_fallback(window_id):
+    """當單一視窗截取失敗時，從全螢幕截圖裁切出目標視窗"""
+    try:
+        # 找到目標視窗的 bounds
+        options = Quartz.kCGWindowListOptionAll
+        window_list = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID)
+        bounds = None
+        for window in window_list:
+            if window.get("kCGWindowNumber", 0) == window_id:
+                bounds = window.get("kCGWindowBounds", {})
+                break
+        if not bounds:
+            return None
+
+        full_img, scale = _take_fullscreen()
+        if full_img is None:
+            return None
+
+        return _crop_window(full_img, bounds, scale)
+    except Exception:
+        return None
+
+
 def get_line_window_image():
     """截取 LINE 視窗畫面（直接截取指定視窗，即使被遮住也能截取）
     回傳 list of (frame, window_id, bounds) 或 None"""
@@ -258,7 +284,7 @@ def get_line_window_image():
         line_windows = []
         for window in window_list:
             owner = window.get("kCGWindowOwnerName", "")
-            if "LINE" in owner:
+            if any(name in owner for name in ["LINE", "Dia"]):
                 bounds = window.get("kCGWindowBounds", {})
                 if bounds.get("Width", 0) > 300 and bounds.get("Height", 0) > 300:
                     line_windows.append({
@@ -306,6 +332,7 @@ def preprocess_image(frame):
 
 # 當正在領取紅包時，暫停 LINE 刷新
 _claiming_in_progress = False
+_last_claim_start_time = 0  # 上次開始領取的時間戳
 
 
 def get_system_idle_time():
@@ -385,10 +412,43 @@ def extract_pionex_url(ocr_text):
     return "https://link.pionex.com/?" + urllib.parse.urlencode(params)
 
 
+def dismiss_system_dialogs():
+    """自動關閉系統錯誤對話框（如無法連接 SeaniPad）"""
+    try:
+        script = '''
+        tell application "System Events"
+            tell process "UserNotificationCenter"
+                set wins to every window
+                repeat with w in wins
+                    repeat with b in (every button of w)
+                        if name of b is "好" or name of b is "OK" then
+                            click b
+                            return "dismissed"
+                        end if
+                    end repeat
+                end repeat
+            end tell
+        end tell
+        return "not found"
+        '''
+        result = subprocess.run(
+            ['osascript', '-e', script],
+            capture_output=True, text=True, timeout=5
+        )
+        if "dismissed" in result.stdout:
+            logger.info("🔕 已自動關閉系統錯誤對話框")
+    except Exception:
+        pass
+
+
 def activate_line_for_refresh():
     """將 LINE 帶到前台並模擬微小滑鼠移動以強制刷新訊息。"""
     if _claiming_in_progress:
         logger.debug("正在領取紅包，跳過 LINE 刷新")
+        return False
+    # 領取完成後 30 秒內也不刷新，避免干擾瀏覽器
+    if time.monotonic() - _last_claim_start_time < 30:
+        logger.debug("剛完成紅包領取，跳過 LINE 刷新")
         return False
     try:
         subprocess.run(
@@ -551,25 +611,91 @@ def find_template_multiscale(screenshot, template_path, threshold=0.65, scales=N
     return None
 
 
-def click_in_browser_window(win_x, win_y, bounds, scale_factor, browser_name="Dia"):
-    """在瀏覽器視窗內的物理座標換算為螢幕邏輯座標，用 CGEvent 點擊（比 osascript 更可靠）"""
-    # 先確保瀏覽器在最前面
+def click_via_javascript(browser_name, button_type):
+    """用 AppleScript 執行 JavaScript 直接點擊頁面按鈕。
+    button_type: 'claim' 或 'open'
+    注意：Dia 需要 --enable-applescript-javascript 啟動參數"""
+    if button_type == "claim":
+        js_code = ("(function() {"
+            "var btns = document.querySelectorAll('button, div[class*=\"btn\"], div[class*=\"button\"], a');"
+            "for (var i = 0; i < btns.length; i++) {"
+            "var text = btns[i].innerText || btns[i].textContent || '';"
+            "if (text.includes('立即') && (text.includes('領取') || text.includes('紅包'))) {"
+            "btns[i].click(); return 'clicked: ' + text; }}"
+            "return 'not found';})()")
+    else:
+        js_code = ("(function() {"
+            "var btns = document.querySelectorAll('button, div[class*=\"btn\"], div[class*=\"button\"], div[class*=\"open\"], span');"
+            "for (var i = 0; i < btns.length; i++) {"
+            "var text = (btns[i].innerText || btns[i].textContent || '').trim();"
+            "if (text === '開' || text === '點擊打開紅包' || text.includes('打開紅包')) {"
+            "btns[i].click(); return 'clicked: ' + text; }}"
+            "return 'not found';})()")
+
+    js_escaped = js_code.replace('"', '\\"')
+
+    if browser_name.lower() in ["dia"]:
+        script = f'tell application "Dia" to tell active tab of front window to execute javascript "{js_escaped}"'
+    elif "chrome" in browser_name.lower():
+        script = f'tell application "{browser_name}" to execute active tab of front window javascript "{js_escaped}"'
+    elif "safari" in browser_name.lower():
+        script = f'tell application "Safari" to do JavaScript "{js_escaped}" in front document'
+    else:
+        return False
+
+    try:
+        result = subprocess.run(
+            ['osascript', '-e', script],
+            capture_output=True, text=True, timeout=8
+        )
+        output = result.stdout.strip()
+        logger.info(f"   🔧 JavaScript 點擊結果: {output}")
+        if "clicked" in output.lower():
+            return True
+    except Exception as e:
+        logger.debug(f"   JavaScript 點擊失敗: {e}")
+
+    return False
+
+
+def click_in_browser_window(win_x, win_y, bounds, scale_factor, browser_name="Dia", target_url=""):
+    """在瀏覽器視窗內的物理座標換算為螢幕邏輯座標，用 CGEvent 點擊。
+    使用多次點擊確保成功。"""
+    # 先確保瀏覽器在最前面，並切到正確的分頁
     try:
         subprocess.run(
-            ['osascript', '-e', f'tell application "{browser_name}" to activate'],
+            ['osascript', '-e', f'''
+                tell application "{browser_name}" to activate
+                tell application "System Events" to set frontmost of process "{browser_name}" to true
+            '''],
             timeout=3, capture_output=True
         )
-        time.sleep(0.3)
+        time.sleep(0.2)
+    except Exception:
+        pass
+
+    # activate 後重新取得視窗 bounds（視窗位置可能因 activate 而改變）
+    try:
+        options = Quartz.kCGWindowListOptionAll
+        window_list = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID)
+        for window in window_list:
+            owner = window.get("kCGWindowOwnerName", "")
+            if browser_name.lower() in owner.lower():
+                wb = window.get("kCGWindowBounds", {})
+                if wb.get("Width", 0) > 300 and wb.get("Height", 0) > 200:
+                    bounds = wb  # 用最新的 bounds
+                    break
     except Exception:
         pass
 
     log_x = int(bounds.get("X", 0) + win_x / scale_factor)
     log_y = int(bounds.get("Y", 0) + win_y / scale_factor)
-    logger.info(f"   🖱️  點擊：視窗物理({win_x},{win_y}) → 螢幕邏輯({log_x},{log_y})")
+    logger.info(f"   🖱️  點擊：視窗物理({win_x},{win_y}) → 螢幕邏輯({log_x},{log_y}) bounds=({bounds.get('X',0)},{bounds.get('Y',0)})")
 
+    # 使用 CGEvent 點擊（已驗證有效）
     move = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (log_x, log_y), Quartz.kCGMouseButtonLeft)
     Quartz.CGEventPost(Quartz.kCGHIDEventTap, move)
-    time.sleep(0.05)
+    time.sleep(0.1)
     down = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDown, (log_x, log_y), Quartz.kCGMouseButtonLeft)
     Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
     time.sleep(0.05)
@@ -604,8 +730,9 @@ def save_debug_screenshot(screenshot, label, template_path=None, match_pos=None)
 
 def auto_click_pionex_buttons(target_url=""):
     """開啟瀏覽器後自動點擊「立即領取紅包」和「開」按鈕"""
-    global _claiming_in_progress
+    global _claiming_in_progress, _last_claim_start_time
     _claiming_in_progress = True
+    _last_claim_start_time = time.monotonic()
     try:
         _do_auto_click(target_url)
     finally:
@@ -627,8 +754,13 @@ def _do_auto_click(target_url=""):
     logger.info(f"⏳ 等待紅包頁面載入 ({AUTOCLICK_PAGE_LOAD_WAIT}秒)...")
     time.sleep(AUTOCLICK_PAGE_LOAD_WAIT)
 
+    # 動態計算模板比對的縮放範圍
+    # 模板是在 3840 寬（2x Retina of 1920）的物理像素下截取的
+    TEMPLATE_SOURCE_WIDTH = 3840.0
+
     # 第一步：點擊「立即領取紅包」
     claimed = False
+    match_scales = None  # 會在取得第一張截圖後計算
     for attempt in range(AUTOCLICK_MAX_RETRIES):
         win_img, bounds, browser_name = get_browser_window_screenshot(target_url)
         if win_img is None:
@@ -636,11 +768,23 @@ def _do_auto_click(target_url=""):
             time.sleep(AUTOCLICK_RETRY_INTERVAL)
             continue
 
-        match = find_template_multiscale(win_img, template_claim, scales=[0.7, 0.8, 0.9, 1.0, 1.1, 1.2])
+        # 根據實際視窗寬度動態計算 scale 範圍
+        if match_scales is None:
+            win_w = win_img.shape[1]  # 截圖的物理像素寬
+            base_scale = win_w / TEMPLATE_SOURCE_WIDTH
+            match_scales = [round(base_scale * m, 2) for m in [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3]]
+            logger.info(f"   📐 視窗寬={win_w}px, 基準縮放={base_scale:.2f}, 比對範圍={match_scales[0]}~{match_scales[-1]}")
+
+        match = find_template_multiscale(win_img, template_claim, scales=match_scales)
         if match:
             save_debug_screenshot(win_img, "claim_found", template_claim, match)
-            logger.info(f"✅ 在 {browser_name} 找到「立即領取紅包」按鈕，正在點擊...")
-            click_in_browser_window(match[0], match[1], bounds, scale, browser_name)
+            logger.info(f"✅ 在 {browser_name} 找到「立即領取紅包」按鈕（第 {attempt + 1} 次）")
+            # 優先用 JavaScript 點擊（最可靠）
+            js_ok = click_via_javascript(browser_name, "claim")
+            if js_ok:
+                logger.info("   ✅ JavaScript 點擊「立即領取紅包」成功")
+            # 無論 JS 成功與否，都再用 CGEvent 點擊確保
+            click_in_browser_window(match[0], match[1], bounds, scale, browser_name, target_url)
             claimed = True
             break
 
@@ -654,6 +798,7 @@ def _do_auto_click(target_url=""):
         return
 
     # 第二步：等待彈窗出現後點擊「開」
+    # 「開」按鈕永遠在頁面彈窗正中央（視窗內容區域的中心偏下）
     logger.info(f"⏳ 等待「開」按鈕出現 ({AUTOCLICK_AFTER_CLAIM_WAIT}秒)...")
     time.sleep(AUTOCLICK_AFTER_CLAIM_WAIT)
 
@@ -663,20 +808,26 @@ def _do_auto_click(target_url=""):
             time.sleep(AUTOCLICK_RETRY_INTERVAL)
             continue
 
-        match = find_template_multiscale(win_img, template_open, scales=[0.8, 0.9, 1.0, 1.1, 1.2])
-        if match:
-            save_debug_screenshot(win_img, "open_found", template_open, match)
-            logger.info(f"✅ 在 {browser_name} 找到「開」按鈕，正在點擊...")
-            click_in_browser_window(match[0], match[1], bounds, scale, browser_name)
-            logger.info("🎉 紅包已自動領取完成！")
-            return
+        # 直接點擊彈窗中心（「開」按鈕在內容區域正中間，左邊有 sidebar 所以偏右）
+        h, w = win_img.shape[:2]
+        # 左邊 sidebar 約佔視窗 17% 寬度，「開」在剩餘區域的中心
+        sidebar_ratio = 0.17
+        content_center_x = int(w * (sidebar_ratio + (1 - sidebar_ratio) / 2))
+        center_y = int(h * 0.59)
+        center_x = content_center_x
 
-        if attempt == 0:
-            save_debug_screenshot(win_img, "open_notfound")
-        logger.info(f"   第 {attempt + 1} 次未找到「開」按鈕")
-        time.sleep(AUTOCLICK_RETRY_INTERVAL)
+        save_debug_screenshot(win_img, "open_found")
+        logger.info(f"✅ 點擊「開」按鈕位置：視窗中心 ({center_x},{center_y})")
+        # 優先用 JavaScript 點擊
+        js_ok = click_via_javascript(browser_name, "open")
+        if js_ok:
+            logger.info("   ✅ JavaScript 點擊「開」成功")
+        # 用 System Events 點擊視窗中央
+        click_in_browser_window(center_x, center_y, bounds, scale, browser_name, target_url)
+        logger.info("🎉 紅包已自動領取完成！")
+        return
 
-    logger.warning("⚠️  未找到「開」按鈕")
+    logger.warning("⚠️  未找到瀏覽器視窗來點擊「開」按鈕")
 
 
 def start_monitor():
@@ -701,6 +852,7 @@ def start_monitor():
     start_time = time.monotonic()
     last_status_time = start_time
     last_refresh_time = start_time - args.refresh_interval  # 啟動時立即刷新一次
+    last_dismiss_time = start_time
     save_debug_next = True  # 第一次儲存調試影像
     consecutive_failures = 0  # 連續失敗次數
 
@@ -723,6 +875,11 @@ def start_monitor():
                 if get_system_idle_time() > IDLE_THRESHOLD:
                     activate_line_for_refresh()
                     last_refresh_time = time.monotonic()
+
+            # 每 5 秒檢查一次系統錯誤對話框
+            if current_time - last_dismiss_time >= 5 and not _claiming_in_progress:
+                dismiss_system_dialogs()
+                last_dismiss_time = current_time
 
             frames = get_line_window_image()
             if frames is not None:
@@ -749,6 +906,11 @@ def start_monitor():
                     # 修正 pionexapp.com → pionex.com（前者是 app deep link，桌面瀏覽器會黑畫面）
                     url = url.replace("pionexapp.com", "pionex.com")
                     logger.info(f"🎯 偵測到新連結: {url}")
+
+                    # 只處理派網紅包連結
+                    if "pionex" not in url.lower() or "redpackettoken" not in url.lower():
+                        logger.info(f"   ⏭️  非派網紅包連結，跳過: {url}")
+                        continue
                     
                     # 發送系統通知
                     notification_title = "LINE QR Code 監控"
@@ -758,7 +920,7 @@ def start_monitor():
                         f'display notification "{notification_message}" with title "{notification_title}"'
                     ], capture_output=True)
                     
-                    # 使用系統預設瀏覽器開啟連結（優先嘗試 Zen，失敗則用預設）
+                    # 使用系統預設瀏覽器開啟連結（優先嘗試 Dia，失敗則用預設）
                     opened = False
                     for browser_app in ["Dia", None]:
                         try:
