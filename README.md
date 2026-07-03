@@ -19,11 +19,12 @@
 在 `AutoLINE_scan_qrcode.command` 頂部可調整：
 
 ```python
-AUTOCLICK_PAGE_LOAD_WAIT   = 0.25  # 開啟瀏覽器後等待頁面載入的秒數
-AUTOCLICK_AFTER_CLAIM_WAIT = 0.8   # 點完「立即領取」後等待「開」按鈕出現的秒數
-AUTOCLICK_RETRY_INTERVAL   = 0.2   # 找不到按鈕時每次重試的間隔秒數
-AUTOCLICK_MAX_RETRIES      = 10    # 每個按鈕最多重試次數
-MONITOR_RESTART_INTERVAL   = 3600  # 自動重啟間隔秒數（每小時）
+AUTOCLICK_PAGE_LOAD_WAIT   = 1.0   # 開啟瀏覽器後等待頁面載入的秒數
+AUTOCLICK_AFTER_CLAIM_WAIT = 0.5   # 點完「立即領取」後等待「開」按鈕出現的秒數
+AUTOCLICK_RETRY_INTERVAL   = 0.3   # 找不到按鈕時每次重試的間隔秒數
+AUTOCLICK_MAX_RETRIES      = 15    # 每個按鈕最多重試次數
+MONITOR_RESTART_INTERVAL   = 3600  # 自動重啟間隔秒數（預設 3600 = 每小時）
+IDLE_THRESHOLD             = 10    # 系統閒置超過此秒數才刷新 LINE
 ```
 
 ## 使用方式
@@ -55,7 +56,9 @@ python3 AutoLINE_scan_qrcode.command [選項]
 
 選項:
   --clean-logs           啟動時清除舊日誌檔案 (預設: 啟用)
-  --keep-logs N          保留最近 N 個日誌檔案 (預設: 0 = 刪除全部)
+  --keep-logs N          保留最近 N 個日誌檔案 (預設: 5)
+  --run-duration N       執行 N 秒後自動結束 (預設: 0 = 永不結束)
+  --refresh-interval N   每 N 秒短暫激活 LINE 以刷新訊息 (預設: 10, 0 = 停用)
   -h, --help             顯示說明訊息
 ```
 

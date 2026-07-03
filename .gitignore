@@ -4,3 +4,6 @@ logs/
 *.log
 *.pid
 __pycache__
+.env
+.proc_check.txt
+TODO_NEXT.md

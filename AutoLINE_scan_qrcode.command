@@ -544,7 +544,9 @@ def get_browser_window_screenshot(target_url=None):
         is_target = target_url and any(kw in title for kw in PIONEX_TITLE_KEYWORDS)
         (priority if is_target else fallback).append((width * height, bounds, owner, title, wid))
 
-    candidates = sorted(priority, reverse=True) + sorted(fallback, reverse=True)
+    # 只用面積排序；不可讓元組 fall through 去比較 bounds(NSDictionary) 而崩潰
+    candidates = (sorted(priority, key=lambda x: x[0], reverse=True)
+                  + sorted(fallback, key=lambda x: x[0], reverse=True))
     if not candidates:
         return None, None, None
 
@@ -649,6 +651,11 @@ def click_via_javascript(browser_name, button_type):
             capture_output=True, text=True, timeout=8
         )
         output = result.stdout.strip()
+        stderr = result.stderr.strip()
+        # 如果 Dia 沒帶 JS 參數，記錄警告（重啟太慢，fallback 到 CGEvent）
+        if "enable-applescript-javascript" in output + stderr:
+            logger.warning("⚠️  Dia 未啟用 AppleScript JS，將 fallback 到 CGEvent 點擊")
+            return False
         logger.info(f"   🔧 JavaScript 點擊結果: {output}")
         if "clicked" in output.lower():
             return True
@@ -779,12 +786,13 @@ def _do_auto_click(target_url=""):
         if match:
             save_debug_screenshot(win_img, "claim_found", template_claim, match)
             logger.info(f"✅ 在 {browser_name} 找到「立即領取紅包」按鈕（第 {attempt + 1} 次）")
-            # 優先用 JavaScript 點擊（最可靠）
+            # 優先用 JavaScript 點擊（不需要螢幕）
             js_ok = click_via_javascript(browser_name, "claim")
             if js_ok:
                 logger.info("   ✅ JavaScript 點擊「立即領取紅包」成功")
-            # 無論 JS 成功與否，都再用 CGEvent 點擊確保
-            click_in_browser_window(match[0], match[1], bounds, scale, browser_name, target_url)
+            else:
+                # JS 失敗時用 CGEvent 點擊（需要螢幕）
+                click_in_browser_window(match[0], match[1], bounds, scale, browser_name, target_url)
             claimed = True
             break
 
@@ -818,21 +826,44 @@ def _do_auto_click(target_url=""):
 
         save_debug_screenshot(win_img, "open_found")
         logger.info(f"✅ 點擊「開」按鈕位置：視窗中心 ({center_x},{center_y})")
-        # 優先用 JavaScript 點擊
+        # 優先用 JavaScript 點擊（不需要螢幕）
         js_ok = click_via_javascript(browser_name, "open")
         if js_ok:
             logger.info("   ✅ JavaScript 點擊「開」成功")
-        # 用 System Events 點擊視窗中央
-        click_in_browser_window(center_x, center_y, bounds, scale, browser_name, target_url)
+        else:
+            # JS 失敗時用 CGEvent 點擊（需要螢幕）
+            click_in_browser_window(center_x, center_y, bounds, scale, browser_name, target_url)
         logger.info("🎉 紅包已自動領取完成！")
         return
 
     logger.warning("⚠️  未找到瀏覽器視窗來點擊「開」按鈕")
 
 
+def ensure_dia_applescript_js():
+    """確保 Dia 帶 --enable-applescript-javascript 參數啟動（JS 點擊不需要螢幕）"""
+    try:
+        result = subprocess.run(
+            ['osascript', '-e', 'tell application "Dia" to tell active tab of front window to execute javascript "1"'],
+            capture_output=True, text=True, timeout=5
+        )
+        if "requires the --enable-applescript-javascript" in result.stdout + result.stderr:
+            logger.info("🔄 Dia 未啟用 AppleScript JS，正在重啟...")
+            subprocess.run(['osascript', '-e', 'tell application "Dia" to quit'], capture_output=True, timeout=5)
+            time.sleep(3)
+            subprocess.run(['open', '-a', 'Dia', '--args', '--enable-applescript-javascript'], capture_output=True)
+            time.sleep(3)
+            logger.info("✅ Dia 已帶 --enable-applescript-javascript 重啟")
+        else:
+            logger.info("✅ Dia AppleScript JS 已可用")
+    except Exception as e:
+        logger.debug(f"確認 Dia JS 狀態失敗: {e}")
+
+
 def start_monitor():
+    ensure_dia_applescript_js()
     previous_urls = set()
     processed_urls = set()
+    processed_tokens = set()
     logger.info("\n" + "=" * 50)
     logger.info("🚀 LINE QR Code 自動偵測監控已啟動 (v2.6)")
     logger.info(f"� 日誌檔案: {log_file}")
@@ -901,8 +932,16 @@ def start_monitor():
                 # 找出新出現且從未處理過的 QR codes
                 new_urls = current_urls - processed_urls
                 for url in new_urls:
+                    # 用 redPacketToken 去重（同一紅包 URL 參數順序可能不同）
+                    import re as _re
+                    _token_match = _re.search(r'redPacketToken=([A-Za-z0-9]+)', url, _re.IGNORECASE)
+                    if _token_match and _token_match.group(1) in processed_tokens:
+                        processed_urls.add(url)
+                        continue
                     # 記錄原始 URL 避免重複處理
                     processed_urls.add(url)
+                    if _token_match:
+                        processed_tokens.add(_token_match.group(1))
                     # 修正 pionexapp.com → pionex.com（前者是 app deep link，桌面瀏覽器會黑畫面）
                     url = url.replace("pionexapp.com", "pionex.com")
                     logger.info(f"🎯 偵測到新連結: {url}")
