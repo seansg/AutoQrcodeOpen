@@ -652,9 +652,11 @@ def click_via_javascript(browser_name, button_type):
         )
         output = result.stdout.strip()
         stderr = result.stderr.strip()
-        # 如果 Dia 沒帶 JS 參數，記錄警告（重啟太慢，fallback 到 CGEvent）
-        if "enable-applescript-javascript" in output + stderr:
-            logger.warning("⚠️  Dia 未啟用 AppleScript JS，將 fallback 到 CGEvent 點擊")
+        # 若瀏覽器未啟用「從 AppleScript 執行 JS」，記錄警告後 fallback 到 CGEvent
+        combined = output + stderr
+        if ("enable-applescript-javascript" in combined
+                or "Allow JavaScript from Apple Events" in combined):
+            logger.warning(f"⚠️  {browser_name} 未啟用 AppleScript JS，將 fallback 到 CGEvent 點擊")
             return False
         logger.info(f"   🔧 JavaScript 點擊結果: {output}")
         if "clicked" in output.lower():
@@ -839,28 +841,7 @@ def _do_auto_click(target_url=""):
     logger.warning("⚠️  未找到瀏覽器視窗來點擊「開」按鈕")
 
 
-def ensure_dia_applescript_js():
-    """確保 Dia 帶 --enable-applescript-javascript 參數啟動（JS 點擊不需要螢幕）"""
-    try:
-        result = subprocess.run(
-            ['osascript', '-e', 'tell application "Dia" to tell active tab of front window to execute javascript "1"'],
-            capture_output=True, text=True, timeout=5
-        )
-        if "requires the --enable-applescript-javascript" in result.stdout + result.stderr:
-            logger.info("🔄 Dia 未啟用 AppleScript JS，正在重啟...")
-            subprocess.run(['osascript', '-e', 'tell application "Dia" to quit'], capture_output=True, timeout=5)
-            time.sleep(3)
-            subprocess.run(['open', '-a', 'Dia', '--args', '--enable-applescript-javascript'], capture_output=True)
-            time.sleep(3)
-            logger.info("✅ Dia 已帶 --enable-applescript-javascript 重啟")
-        else:
-            logger.info("✅ Dia AppleScript JS 已可用")
-    except Exception as e:
-        logger.debug(f"確認 Dia JS 狀態失敗: {e}")
-
-
 def start_monitor():
-    ensure_dia_applescript_js()
     previous_urls = set()
     processed_urls = set()
     processed_tokens = set()
@@ -959,9 +940,9 @@ def start_monitor():
                         f'display notification "{notification_message}" with title "{notification_title}"'
                     ], capture_output=True)
                     
-                    # 使用系統預設瀏覽器開啟連結（優先嘗試 Dia，失敗則用預設）
+                    # 使用系統預設瀏覽器開啟連結（優先嘗試 Safari，失敗則用預設）
                     opened = False
-                    for browser_app in ["Dia", None]:
+                    for browser_app in ["Safari", None]:
                         try:
                             if browser_app:
                                 subprocess.run(['open', '-a', browser_app, url], check=True, capture_output=True)
