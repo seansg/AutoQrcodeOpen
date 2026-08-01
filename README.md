@@ -1,4 +1,4 @@
-# LINE QR Code 自動偵測監控 + Pionex 紅包自動領取 v2.6
+# LINE QR Code 自動偵測監控 + Pionex 紅包自動領取 v2.7
 
 自動偵測 LINE 視窗中的 QR code，開啟連結後自動點擊「立即領取紅包」和「開」按鈕。
 
@@ -8,7 +8,8 @@
 - ✅ 自動點擊 Pionex 紅包「立即領取」+「開」按鈕
 - ✅ 使用 Quartz API 截圖（不觸發權限對話框）
 - ✅ 支援 RustDesk 遠端環境（CGEvent 滑鼠點擊）
-- ✅ 即使 LINE 被其他視窗遮住也能截取
+- ✅ 即使 LINE 被其他視窗遮住、或在其他桌面（Space）也能截取
+  （macOS 14+ 單視窗 Quartz 截圖已失效，自動改用 `screencapture -l` CLI）
 - ✅ 多尺度模板比對 (OpenCV)
 - ✅ 每小時自動重啟
 - ✅ 完整的日誌記錄
@@ -19,7 +20,7 @@
 在 `AutoLINE_scan_qrcode.command` 頂部可調整：
 
 ```python
-AUTOCLICK_PAGE_LOAD_WAIT   = 1.0   # 開啟瀏覽器後等待頁面載入的秒數
+AUTOCLICK_PAGE_LOAD_WAIT   = 2.0   # 開啟瀏覽器後等待頁面載入的秒數
 AUTOCLICK_AFTER_CLAIM_WAIT = 0.5   # 點完「立即領取」後等待「開」按鈕出現的秒數
 AUTOCLICK_RETRY_INTERVAL   = 0.3   # 找不到按鈕時每次重試的間隔秒數
 AUTOCLICK_MAX_RETRIES      = 15    # 每個按鈕最多重試次數
@@ -67,7 +68,7 @@ python3 AutoLINE_scan_qrcode.command [選項]
 - Python 3.x
 - macOS (使用 Quartz 框架)
 - LINE 應用程式
-- Dia 瀏覽器（或其他 Chromium 瀏覽器）
+- Safari（或其他 Chromium 瀏覽器，如 Chrome、Brave、Edge）
 
 ### 必要套件
 

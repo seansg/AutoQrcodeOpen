@@ -1,0 +1,255 @@
+# SPEC — LINE QR Code 自動偵測監控 + Pionex 紅包自動領取
+
+- **版本**：v2.7
+- **主程式**：`AutoLINE_scan_qrcode.command`（Python 3.11，單檔腳本，約 1000 行）
+- **平台**：macOS（依賴 Quartz / Vision / AppleScript，不可跨平台）
+- **執行模式**：長駐背景程序（launchd KeepAlive）或前台直接執行
+
+---
+
+## 1. 系統目標
+
+持續監控 macOS 上 LINE 應用程式的視窗畫面，即時偵測其中出現的 Pionex（派網）紅包連結（QR code 或純文字連結），偵測到後自動以 Safari 開啟連結，並自動點擊網頁上的「立即領取紅包」與「開」按鈕，完成無人值守的紅包領取。
+
+### 非目標
+
+- 不處理非 Pionex 的 QR code / 連結（偵測到會記錄後跳過）
+- 不支援 macOS 以外的平台
+- 不做多顯示器支援（截圖以主顯示器為準）
+
+---
+
+## 2. 系統架構
+
+```
+┌─────────────────────────────────────────────────────────┐
+│  launchd (com.sean.qrcode-monitor.plist, KeepAlive)     │
+│    └── 主程序（每 MONITOR_RESTART_INTERVAL 秒自我重啟）   │
+│          └── 監控主迴圈（每 0.5 秒一輪）                  │
+│                ├── LINE 視窗截圖（Quartz CGWindowList）  │
+│                ├── QR code 解碼（pyzbar + OpenCV 前處理）│
+│                ├── OCR 文字連結偵測（Vision framework）  │
+│                ├── URL 去重與過濾（redPacketToken）      │
+│                ├── 開啟瀏覽器（Safari 優先）             │
+│                └── 背景執行緒：自動點擊紅包按鈕           │
+│                      ├── 模板比對（OpenCV multiscale）  │
+│                      ├── JavaScript 點擊（AppleScript） │
+│                      └── CGEvent 滑鼠點擊（fallback）   │
+└─────────────────────────────────────────────────────────┘
+```
+
+### 2.1 主要相依套件
+
+| 類別 | 套件 / 工具 | 用途 |
+|------|------------|------|
+| 截圖 | pyobjc-framework-Quartz | CGWindowList 視窗截圖（免 screencapture 權限對話框） |
+| QR 解碼 | pyzbar（系統需 `brew install zbar`） | QR code 解碼 |
+| 影像處理 | opencv-python、numpy | 前處理、模板比對 |
+| OCR | macOS Vision framework（objc 動態載入） | 偵測純文字紅包連結 |
+| 自動化 | osascript（AppleScript）、Quartz CGEvent | 激活應用、JS 注入點擊、滑鼠模擬 |
+
+啟動時若 import 失敗，程式會自動 `pip install` 必要套件後重試；zbar 缺失則提示安裝並退出。
+
+---
+
+## 3. 功能規格
+
+### 3.1 LINE 視窗擷取（`get_line_window_image`）
+
+- 透過 `CGWindowListCopyWindowInfo` 列舉所有視窗，篩選 owner 名稱含 `"LINE"` 且尺寸 > 300×300 的視窗。
+- 單視窗截取採三層策略（`_capture_window_by_id`）：
+  1. `CGWindowListCreateImage`（`kCGWindowListOptionIncludingWindow`）——舊版 macOS 可用；macOS 14+ 此 API 單視窗模式已失效（永遠回傳 None）
+  2. `screencapture -x -o -l <window_id>` CLI（v2.7 新增）——走新版截圖服務，**可截取其他桌面（Space）或被遮蔽的視窗**，每視窗約 100ms
+  3. 全螢幕截圖後依視窗 bounds 裁切（`_capture_window_by_id_fallback`）——僅適用於 active 桌面上未被遮蔽的視窗
+- 截圖直接從 CGImage raw data（BGRA）轉 numpy array，避開 AppKit 主線程限制。
+- 回傳 `[(frame, window_id, bounds), ...]`，找不到視窗回傳 `None`。
+
+### 3.2 QR code 偵測（`detect_qrcodes`）
+
+偵測策略（早期退出：任一步驟成功即返回）：
+
+1. 原始彩色影像直接以 pyzbar 解碼（限定 `QRCODE` symbol）。
+2. 失敗則做前處理後逐一解碼：
+   - 灰階
+   - 2 倍放大（INTER_CUBIC）
+   - 放大後自適應二值化（Gaussian, block=11, C=2）
+3. 全部失敗且 `save_debug=True` 時，將原圖與各前處理影像存到 `debug_screenshots/`（僅程式啟動後第一輪）。
+
+### 3.3 OCR 文字連結偵測（`detect_text_links`）
+
+- 使用 Vision `VNRecognizeTextRequest`（fast 模式，語言 `en` + `zh-Hant`）對 LINE 視窗截圖做文字辨識。
+- v2.7 起直接重用 QR 偵測已截取的畫面（numpy → PNG bytes → `VNImageRequestHandler initWithData`），不再重複截圖。
+- 比對規則（容忍 OCR 錯字）：
+  - 文字含 `pionex` 的常見誤判變體（`10nex`、`plonex`、`pioncx`）且含 `link.pionex` 或 `.com/`
+  - 或文字含 `redpackettoken=`
+- 命中後由 `extract_pionex_url` 以 regex 抽出 `redPacketToken`（及可選 `referral`），**重組**為標準 URL：
+  `https://link.pionex.com/?url=...&page=RedPacket&redPacketToken=<token>[&referral=<ref>]`
+- Vision 載入失敗時此功能靜默停用（僅啟動時 warning）。
+
+### 3.4 URL 過濾與去重
+
+- 每輪彙整所有視窗的 QR + OCR URL，與 `processed_urls`（歷史已處理集合）做差集取新 URL。
+- **以 `redPacketToken` 為去重主鍵**（`processed_tokens`）：同一紅包因參數順序不同產生的不同 URL 只處理一次。
+- 網域修正：`pionexapp.com` → `pionex.com`（前者是 app deep link，桌面瀏覽器開啟會黑畫面）。
+- 過濾條件：URL 需同時含 `pionex` 與 `redpackettoken`（不分大小寫），否則記錄後跳過。
+- 去重集合僅存在記憶體中，**程序重啟後清空**（同一紅包重啟後可能重開，實際由 Pionex 端擋重複領取）。
+
+### 3.5 開啟瀏覽器
+
+- 偵測到新紅包 URL 後：
+  1. 發送 macOS 系統通知。
+  2. **優先以 `open -a Safari <url>` 開啟**；Safari 失敗（CalledProcessError / FileNotFoundError）則 fallback `webbrowser.open()`（系統預設瀏覽器）。
+  3. 開啟成功後，啟動 daemon 背景執行緒執行自動點擊，不阻塞監控迴圈。
+
+### 3.6 自動點擊紅包按鈕（`auto_click_pionex_buttons` / `_do_auto_click`）
+
+流程分兩步，v2.7 起皆以「**JS 點擊優先重試**，視覺定位僅作 fallback」執行（舊版先做模板比對，曾在頁面載入中的黑畫面上以 0.887 信心度誤判工具列元件）：
+
+**前置**
+- 設定 `_claiming_in_progress = True`（暫停 LINE 刷新，見 3.7），記錄開始時間。
+- 等待頁面載入 `AUTOCLICK_PAGE_LOAD_WAIT`（2.0s）。
+- 需要 `templates/btn_claim.png`、`templates/btn_open.png` 模板圖，缺失則跳過。
+
+**步驟一：點擊「立即領取紅包」**
+- 最多重試 `AUTOCLICK_MAX_RETRIES`（15）次，間隔 `AUTOCLICK_RETRY_INTERVAL`（0.3s）。
+- 每次重試順序：
+  1. **JS 點擊**（見 3.6.3）——頁面 DOM 就緒即成功，不受載入中黑畫面影響
+  2. JS 找不到按鈕時做多尺度模板比對（見 3.6.2）——**先裁掉視窗頂部 110 邏輯點的工具列區域**避免誤判，命中後以 CGEvent 實體點擊（見 3.6.4）
+- 15 次都失敗 → 記錄警告並中止本次領取。
+
+**步驟二：點擊「開」**
+- 等待 `AUTOCLICK_AFTER_CLAIM_WAIT`（0.5s）讓彈窗出現。
+- 每 `AUTOCLICK_RETRY_INTERVAL` 重試 JS 點擊，最多 `AUTOCLICK_MAX_RETRIES` 次（等彈窗 DOM 出現）。
+- 全部失敗才用 CGEvent 點擊視窗幾何中心（水平 50%、垂直 59%；v2.6 殘留的 Dia sidebar 17% 偏移已移除，Safari 下會點偏右約 116px）。
+
+#### 3.6.1 瀏覽器視窗選擇（`get_browser_window_screenshot`）
+
+- 候選瀏覽器：`Safari`（最優先）、Chrome、Firefox、Arc、Brave、Edge、Opera、Vivaldi。
+- 尺寸門檻：寬 ≥ 300、高 ≥ 200。
+- 排序：視窗標題含 Pionex 關鍵字（`派網`/`pionex`/`紅包`/`red-packet`/`red packet`）者優先，其次按面積由大到小。
+- 依序嘗試截圖，第一個成功者即採用。
+
+#### 3.6.2 多尺度模板比對（`find_template_multiscale`）
+
+- `cv2.matchTemplate`（TM_CCOEFF_NORMED）灰階比對，信心度門檻 0.65。
+- 縮放範圍動態計算：模板以 3840px 寬（2x Retina of 1920）截取，依實際視窗寬算出基準縮放，再乘上 0.7~1.3 共 7 個尺度。
+- 回傳按鈕中心點（截圖內物理像素座標）與信心度。
+
+#### 3.6.3 JavaScript 點擊（`click_via_javascript`）
+
+- 以 AppleScript 注入 JS，遍歷 `button` / `div[class*=btn]` / `a` 等元素，按文字內容比對：
+  - claim：文字含「立即」且（「領取」或「紅包」）
+  - open：文字為「開」或含「打開紅包」
+- 瀏覽器分派：Safari 用 `do JavaScript ... in front document`；Chrome 系用 `execute active tab ... javascript`；其他瀏覽器不支援直接回傳 False。
+- 若瀏覽器未開啟「允許 Apple Events 執行 JavaScript」，記錄警告並回傳 False（觸發 CGEvent fallback）。
+
+#### 3.6.4 CGEvent 實體點擊（`click_in_browser_window`）
+
+- 先 AppleScript activate 瀏覽器並置前，重新讀取最新視窗 bounds（activate 可能移動視窗）。
+- 視窗內物理座標 ÷ Retina 縮放比 + 視窗邏輯原點 = 螢幕邏輯座標。
+- 以 CGEvent 送出 MouseMoved → LeftMouseDown → LeftMouseUp。
+- 適用於 RustDesk 等遠端環境；**需要螢幕解鎖且滑鼠可控**。
+
+### 3.7 LINE 訊息刷新（`activate_line_for_refresh`）
+
+解決 LINE 在背景時訊息不更新的問題：
+
+- 每 `--refresh-interval`（預設 10s）將 LINE activate 到前台，並以 CGEvent 模擬滑鼠微移（+1px 再移回）強制刷新。
+- **抑制條件**（避免干擾使用者與領取流程）：
+  - 系統閒置時間（`ioreg` HIDIdleTime）≤ `IDLE_THRESHOLD`（10s）→ 使用者正在操作，跳過
+  - `_claiming_in_progress` 為 True → 正在領取，跳過
+  - 距上次領取開始 < 30s → 跳過
+
+### 3.8 系統對話框自動關閉（`dismiss_system_dialogs`）
+
+- 每 5 秒（非領取中）檢查 `UserNotificationCenter` 的視窗，自動點擊「好」/「OK」按鈕，處理如「無法連接 SeaniPad」等干擾對話框。
+
+### 3.9 自我重啟機制
+
+- 未指定 `--run-duration` 時進入自動重啟模式：每輪執行 `MONITOR_RESTART_INTERVAL`（3600s）後結束 `start_monitor()`，等 2 秒重啟（記憶體/狀態歸零），並發系統通知。
+- 配合 launchd `KeepAlive`，程序異常退出也會被重新拉起。
+
+### 3.10 日誌
+
+- 同時輸出到 console（launchd 導向 `logs/launchd_stdout.log`）與 `logs/qrcode_monitor_<timestamp>.log`。
+- 啟動時預設清理舊日誌，保留最近 `--keep-logs`（5）個。
+- 每 10 秒輸出一次心跳（檢查次數、已處理數、連續截圖失敗數）。
+
+---
+
+## 4. 可調參數
+
+### 4.1 程式碼頂部常數
+
+| 常數 | 預設 | 說明 |
+|------|------|------|
+| `AUTOCLICK_PAGE_LOAD_WAIT` | 2.0s | 開瀏覽器後等頁面載入 |
+| `AUTOCLICK_AFTER_CLAIM_WAIT` | 0.5s | 點完「立即領取」後等「開」彈窗 |
+| `AUTOCLICK_RETRY_INTERVAL` | 0.3s | 找不到按鈕的重試間隔 |
+| `AUTOCLICK_MAX_RETRIES` | 15 | 每個按鈕最大重試次數 |
+| `MONITOR_RESTART_INTERVAL` | 3600s | 自我重啟週期 |
+| `IDLE_THRESHOLD` | 10s | 系統閒置超過此秒數才刷新 LINE |
+
+### 4.2 命令列參數
+
+| 參數 | 預設 | 說明 |
+|------|------|------|
+| `--clean-logs` | 啟用 | 啟動時清舊日誌 |
+| `--keep-logs N` | 5 | 保留最近 N 個日誌 |
+| `--run-duration N` | 0 | 執行 N 秒後結束（0 = 自動重啟模式） |
+| `--refresh-interval N` | 10 | 每 N 秒激活 LINE 刷新（0 = 停用） |
+
+---
+
+## 5. 部署與運維
+
+| 檔案 | 用途 |
+|------|------|
+| `com.sean.qrcode-monitor.plist` | launchd LaunchAgent（RunAtLoad + KeepAlive，Interactive，設定 `DYLD_LIBRARY_PATH` 指向 zbar） |
+| `start` | 複製 plist 到 `~/Library/LaunchAgents/` 並 `launchctl load` |
+| `stop` | `launchctl unload` |
+| `check_status.sh` / `view_logs.sh` | 狀態檢查 / 日誌查看 |
+| `templates/btn_claim.png`、`templates/btn_open.png` | 按鈕模板圖（3840px 寬螢幕下截取） |
+
+### 5.1 系統權限需求
+
+- **螢幕錄製**：python3 需加入「隱私權與安全性 → 螢幕錄製」（Quartz 視窗截圖）
+- **輔助使用**：python3 需加入「輔助使用」（CGEvent 滑鼠事件、System Events）
+- **Safari**：需啟用「允許來自 Apple Events 的 JavaScript」（開發選單）才能走 JS 點擊路徑，否則自動 fallback 到實體點擊
+
+Python 路徑固定為 `/Users/sean/.asdf/installs/python/3.11.0/bin/python3`（shebang 與 plist 皆寫死）。
+
+---
+
+## 6. 已知限制與注意事項
+
+1. **LINE 不會繪製「完全不可見」的視窗**：聊天視窗在其他桌面（Space）或被完全遮住時，LINE 停止重繪，截圖只能拿到凍結的舊畫面，新訊息中的 QR code 偵測不到。**收紅包的聊天視窗必須放在 active 桌面上**（可被部分遮擋）。每 10 秒的「激活 LINE」刷新可緩解被遮蔽的情況，但救不了其他 Space 上的視窗。headless（無螢幕）運行時所有視窗塌縮回虛擬顯示器，此問題反而緩解。
+2. **CGEvent 點擊需要實體/遠端桌面環境**：螢幕鎖定時 JS 點擊仍可運作（Safari 需前述設定），但 CGEvent fallback 會失效。
+3. **「開」按鈕 fallback 採固定比例定位**（寬 50%、高 59%），Pionex 改版頁面佈局時需要調整；主要路徑（JS 依按鈕文字搜尋）不受佈局影響。
+4. **模板比對對 UI 改版敏感**：按鈕外觀改變需重新截取 `templates/` 模板。
+5. **去重狀態不持久化**：每小時重啟後 `processed_tokens` 清空，同一畫面上仍存在的紅包會被重新開啟（依賴 Pionex 端阻擋重複領取）。
+6. **OCR fast 模式有誤判率**：以錯字變體白名單緩解，token regex 仍可能因 OCR 錯字漏抓。
+7. **`debug_screenshots/` 會持續累積**（目前已達數千張），無自動清理機制。
+8. **多顯示器**：Retina 縮放比只取主顯示器，副螢幕上的視窗座標換算可能不準。
+9. **系統睡眠會中斷監控**：headless 運行時需 `sudo pmset -a sleep 0` 或以 caffeinate 常駐防睡眠。
+
+---
+
+## 7. 主流程時序
+
+```
+每 0.5s 迴圈：
+  ├── 每 10s：輸出心跳日誌
+  ├── 每 refresh_interval 且系統閒置 > 10s：激活 LINE 刷新
+  ├── 每 5s（非領取中）：自動關閉系統錯誤對話框
+  ├── 截取所有 LINE 視窗
+  │     ├── 每個視窗：QR 解碼 + OCR 連結偵測
+  │     └── 彙整 URL → token 去重 → 過濾非 Pionex 紅包
+  └── 對每個新紅包 URL：
+        ├── 系統通知
+        ├── Safari 開啟（fallback 系統預設瀏覽器）
+        └── 背景執行緒自動點擊：
+              等 2.0s → [JS 點「立即領取」；失敗才模板比對(裁掉工具列)+CGEvent × ≤15 次]
+                → 等 0.5s → [JS 點「開」× ≤15 次]
+                → 全失敗才 CGEvent 點視窗中心(50%, 59%) → 完成
+```

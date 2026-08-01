@@ -1,6 +1,6 @@
 #!/Users/sean/.asdf/installs/python/3.11.0/bin/python3
 # -*- coding: utf-8 -*-
-# Version: 2.6
+# Version: 2.7
 
 import os
 import sys
@@ -17,7 +17,7 @@ from datetime import datetime
 # ────────────────────────────────────────────
 # 自動點擊紅包設定（可自行調整）
 # ────────────────────────────────────────────
-AUTOCLICK_PAGE_LOAD_WAIT   = 1.0   # 開啟瀏覽器後等待頁面載入的秒數
+AUTOCLICK_PAGE_LOAD_WAIT   = 2.0   # 開啟瀏覽器後等待頁面載入的秒數
 AUTOCLICK_AFTER_CLAIM_WAIT = 0.5   # 點完「立即領取紅包」後等待「開」按鈕出現的秒數
 AUTOCLICK_RETRY_INTERVAL   = 0.3   # 找不到按鈕時每次重試的間隔秒數
 AUTOCLICK_MAX_RETRIES      = 15    # 每個按鈕最多重試次數
@@ -55,6 +55,11 @@ parser.add_argument(
     type=int,
     default=10,
     help="每 N 秒短暫激活 LINE 以刷新訊息 (預設: 10, 0 = 停用)",
+)
+parser.add_argument(
+    "--scan-dia",
+    action="store_true",
+    help="同時掃描 Dia 瀏覽器視窗是否有 QR code (預設: 只掃 LINE)",
 )
 args = parser.parse_args()
 
@@ -212,6 +217,32 @@ def _crop_window(full_screen, bounds, scale):
     return cropped if cropped.size > 0 else None
 
 
+def _capture_window_via_screencapture(window_id):
+    """用 macOS screencapture CLI 截取單一視窗。
+    走新版截圖服務，可截取其他桌面（Space）或被遮蔽的視窗。"""
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="qrmon_")
+        os.close(fd)
+        result = subprocess.run(
+            ["screencapture", "-x", "-o", "-l", str(window_id), tmp_path],
+            capture_output=True, timeout=5,
+        )
+        if result.returncode != 0:
+            logger.debug(f"screencapture 失敗 (wid={window_id}): {result.stderr.decode(errors='ignore').strip()}")
+            return None
+        return cv2.imread(tmp_path)  # 檔案不存在或無效時回傳 None
+    except Exception as e:
+        logger.debug(f"screencapture CLI 例外 (wid={window_id}): {e}")
+        return None
+    finally:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 def _capture_window_by_id(window_id):
     """用 Quartz API 直接截取指定視窗（即使被遮住也能截取）"""
     try:
@@ -222,10 +253,13 @@ def _capture_window_by_id(window_id):
             Quartz.kCGWindowImageBoundsIgnoreFraming,
         )
         if image_ref is None:
-            # fallback: 從全螢幕截圖裁切出目標視窗
+            # macOS 14+ 的單視窗 CGWindowListCreateImage 已失效（永遠回傳 None），
+            # 改用 screencapture CLI（可截取其他桌面 / 被遮蔽的視窗）
+            img = _capture_window_via_screencapture(window_id)
+            if img is not None:
+                return img
+            # 最後手段：全螢幕裁切（只適用於 active 桌面上未被遮蔽的視窗）
             return _capture_window_by_id_fallback(window_id)
-        if image_ref is None:
-            return None
 
         width = Quartz.CGImageGetWidth(image_ref)
         height = Quartz.CGImageGetHeight(image_ref)
@@ -274,8 +308,17 @@ def _capture_window_by_id_fallback(window_id):
         return None
 
 
+# 掃描 QR code / 文字連結的來源視窗（owner 名稱關鍵字）。
+# 預設只掃 LINE 聊天視窗——紅包 QR/連結只會出現在這裡。掃瀏覽器視窗又大又慢。
+# 帶 --scan-dia 時額外掃 Dia 瀏覽器（大視窗，每個約多 0.5~1.5 秒/輪）。
+SCAN_WINDOW_OWNERS = ["LINE"]
+if args.scan_dia:
+    SCAN_WINDOW_OWNERS.append("Dia")
+    logger.info("🔍 已啟用掃描 Dia 瀏覽器 QR code")
+
+
 def get_line_window_image():
-    """截取 LINE 視窗畫面（直接截取指定視窗，即使被遮住也能截取）
+    """截取掃描來源視窗畫面（LINE / Dia，直接截取指定視窗，即使被遮住也能截取）
     回傳 list of (frame, window_id, bounds) 或 None"""
     try:
         options = Quartz.kCGWindowListOptionAll
@@ -284,12 +327,19 @@ def get_line_window_image():
         line_windows = []
         for window in window_list:
             owner = window.get("kCGWindowOwnerName", "")
-            if any(name in owner for name in ["LINE", "Dia"]):
+            if any(name in owner for name in SCAN_WINDOW_OWNERS):
                 bounds = window.get("kCGWindowBounds", {})
-                if bounds.get("Width", 0) > 300 and bounds.get("Height", 0) > 300:
+                win_name = window.get("kCGWindowName", "")
+                # 只掃彈出的聊天視窗（標題=聊天室名稱）。排除：
+                #   無標題 = LINE 的 306x306 隱藏輔助視窗
+                #   標題="LINE" = 主視窗（聯絡人/清單）
+                if not win_name.strip() or win_name == "LINE":
+                    continue
+                if bounds.get("Width", 0) > 340 and bounds.get("Height", 0) > 340:
                     line_windows.append({
                         "window_id": window.get("kCGWindowNumber", 0),
-                        "name": window.get("kCGWindowName", ""),
+                        "name": win_name,
+                        "owner": owner,
                         "bounds": bounds,
                     })
 
@@ -298,7 +348,7 @@ def get_line_window_image():
 
         all_frames = []
         for window_info in line_windows:
-            logger.debug(f"掃描 LINE 視窗: {window_info['name']}")
+            logger.debug(f"掃描視窗: {window_info['owner']} 「{window_info['name']}」")
             frame = _capture_window_by_id(window_info["window_id"])
             if frame is not None:
                 all_frames.append((frame, window_info["window_id"], window_info["bounds"]))
@@ -330,6 +380,19 @@ def preprocess_image(frame):
     return processed_frames
 
 
+# 各視窗上次畫面簽章：畫面沒變就跳過 QR/OCR 偵測（偵測比截圖貴一個數量級）
+_window_frame_sigs = {}
+
+
+def _frame_unchanged(window_id, frame):
+    # ponytail: 稀疏取樣逐 byte 比對，若閃爍游標造成漏判再改感知 hash
+    sig = frame[::32, ::32].tobytes()
+    if _window_frame_sigs.get(window_id) == sig:
+        return True
+    _window_frame_sigs[window_id] = sig
+    return False
+
+
 # 當正在領取紅包時，暫停 LINE 刷新
 _claiming_in_progress = False
 _last_claim_start_time = 0  # 上次開始領取的時間戳
@@ -345,28 +408,24 @@ def get_system_idle_time():
         return 0.0
 
 
-def detect_text_links(window_id, bounds):
-    """用 Vision OCR 偵測 LINE 視窗中的 Pionex 紅包文字連結，回傳 URL 列表。"""
-    if not _VISION_AVAILABLE:
+def detect_text_links(frame):
+    """用 Vision OCR 偵測 LINE 視窗截圖中的 Pionex 紅包文字連結，回傳 URL 列表。
+    直接重用已截取的畫面（numpy BGR），避免重複截圖。"""
+    if not _VISION_AVAILABLE or frame is None:
         return []
     try:
-        img_ref = Quartz.CGWindowListCreateImage(
-            Quartz.CGRectNull,
-            Quartz.kCGWindowListOptionIncludingWindow,
-            window_id,
-            Quartz.kCGWindowImageBoundsIgnoreFraming,
-        )
-        if img_ref is None:
+        if frame.shape[0] < 10 or frame.shape[1] < 10:
             return []
-        width = Quartz.CGImageGetWidth(img_ref)
-        height = Quartz.CGImageGetHeight(img_ref)
-        if width < 10 or height < 10:
+        ok, png_buf = cv2.imencode(".png", frame)
+        if not ok:
             return []
+        import Foundation
+        png_data = Foundation.NSData.dataWithBytes_length_(png_buf.tobytes(), len(png_buf))
 
         request = VNRecognizeTextRequest.alloc().init()
         request.setRecognitionLevel_(1)
         request.setRecognitionLanguages_(['en', 'zh-Hant'])
-        handler = VNImageRequestHandler.alloc().initWithCGImage_options_(img_ref, None)
+        handler = VNImageRequestHandler.alloc().initWithData_options_(png_data, None)
         success = handler.performRequests_error_([request], None)
         if not success:
             return []
@@ -451,6 +510,8 @@ def activate_line_for_refresh():
         logger.debug("剛完成紅包領取，跳過 LINE 刷新")
         return False
     try:
+        # 只把 LINE app 帶到前景刷新訊息，不聚焦特定對話。
+        # 不可 AXRaise 個別聊天視窗——那會讓 LINE 把該對話標成已讀。
         subprocess.run(
             ["osascript", "-e", 'tell application "LINE" to activate'],
             capture_output=True, timeout=3,
@@ -513,8 +574,8 @@ def detect_qrcodes(frame, save_debug=False):
 
 
 BROWSER_NAMES = [
-    "Dia", "Google Chrome", "Chrome", "Safari", "Firefox",
-    "Arc", "Brave Browser", "Microsoft Edge", "Opera", "Vivaldi",
+    "Safari", "Google Chrome", "Chrome", "Firefox",
+    "Arc", "Brave Browser", "Microsoft Edge", "Opera", "Vivaldi", "Dia",
 ]
 
 # 視窗標題關鍵字，用來辨識含有目標 URL 的視窗
@@ -613,10 +674,11 @@ def find_template_multiscale(screenshot, template_path, threshold=0.65, scales=N
     return None
 
 
-def click_via_javascript(browser_name, button_type):
+def click_via_javascript(browser_name, button_type, target_url=""):
     """用 AppleScript 執行 JavaScript 直接點擊頁面按鈕。
     button_type: 'claim' 或 'open'
-    注意：Dia 需要 --enable-applescript-javascript 啟動參數"""
+    target_url: 紅包 URL，用來定位正確分頁（多個 Safari 視窗/分頁時避免點錯）
+    注意：Safari 需在「開發者」選單啟用「允許來自 Apple 事件的 JavaScript」"""
     if button_type == "claim":
         js_code = ("(function() {"
             "var btns = document.querySelectorAll('button, div[class*=\"btn\"], div[class*=\"button\"], a');"
@@ -636,12 +698,37 @@ def click_via_javascript(browser_name, button_type):
 
     js_escaped = js_code.replace('"', '\\"')
 
-    if browser_name.lower() in ["dia"]:
-        script = f'tell application "Dia" to tell active tab of front window to execute javascript "{js_escaped}"'
+    # 從 URL 抓 redPacketToken，用來在多分頁中定位正確的紅包分頁
+    import re as _re
+    _m = _re.search(r'redPacketToken=([A-Za-z0-9]+)', target_url, _re.IGNORECASE)
+    token = _m.group(1) if _m else ""
+
+    if "safari" in browser_name.lower():
+        if token:
+            # 先找網址含 token 的分頁；重導後 token 可能掉了，再退而找 red-packet 頁。
+            # 都找不到才回傳 tab not found（會 fallback 到模板/CGEvent 點擊）。
+            def _find_tab(match):
+                return (
+                    '  repeat with w in windows\n'
+                    '    repeat with t in tabs of w\n'
+                    f'      if (URL of t) contains "{match}" then\n'
+                    '        set current tab of w to t\n'
+                    f'        return (do JavaScript "{js_escaped}" in t)\n'
+                    '      end if\n'
+                    '    end repeat\n'
+                    '  end repeat\n'
+                )
+            script = (
+                'tell application "Safari"\n'
+                + _find_tab(token)
+                + _find_tab("red-packet")
+                + '  return "tab not found"\n'
+                'end tell'
+            )
+        else:
+            script = f'tell application "Safari" to do JavaScript "{js_escaped}" in front document'
     elif "chrome" in browser_name.lower():
         script = f'tell application "{browser_name}" to execute active tab of front window javascript "{js_escaped}"'
-    elif "safari" in browser_name.lower():
-        script = f'tell application "Safari" to do JavaScript "{js_escaped}" in front document'
     else:
         return False
 
@@ -667,7 +754,7 @@ def click_via_javascript(browser_name, button_type):
     return False
 
 
-def click_in_browser_window(win_x, win_y, bounds, scale_factor, browser_name="Dia", target_url=""):
+def click_in_browser_window(win_x, win_y, bounds, scale_factor, browser_name="Safari", target_url=""):
     """在瀏覽器視窗內的物理座標換算為螢幕邏輯座標，用 CGEvent 點擊。
     使用多次點擊確保成功。"""
     # 先確保瀏覽器在最前面，並切到正確的分頁
@@ -784,17 +871,23 @@ def _do_auto_click(target_url=""):
             match_scales = [round(base_scale * m, 2) for m in [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3]]
             logger.info(f"   📐 視窗寬={win_w}px, 基準縮放={base_scale:.2f}, 比對範圍={match_scales[0]}~{match_scales[-1]}")
 
-        match = find_template_multiscale(win_img, template_claim, scales=match_scales)
+        # 每次重試都先嘗試 JS 點擊——頁面載入完成後 DOM 就緒即成功，
+        # 不受載入中黑畫面影響，也不會誤點
+        if click_via_javascript(browser_name, "claim", target_url):
+            logger.info(f"✅ JavaScript 點擊「立即領取紅包」成功（第 {attempt + 1} 次）")
+            claimed = True
+            break
+
+        # JS 找不到按鈕時才用模板比對。排除瀏覽器頂部工具列區域，
+        # 避免比對到工具列上的深色元件（曾發生 0.887 信心度的誤判）
+        toolbar_cut = int(110 * scale)  # Safari 工具列 + 書籤列約 110 邏輯點
+        content_img = win_img[toolbar_cut:]
+        match = find_template_multiscale(content_img, template_claim, scales=match_scales)
         if match:
+            match = (match[0], match[1] + toolbar_cut, match[2])  # 座標補回裁掉的高度
             save_debug_screenshot(win_img, "claim_found", template_claim, match)
-            logger.info(f"✅ 在 {browser_name} 找到「立即領取紅包」按鈕（第 {attempt + 1} 次）")
-            # 優先用 JavaScript 點擊（不需要螢幕）
-            js_ok = click_via_javascript(browser_name, "claim")
-            if js_ok:
-                logger.info("   ✅ JavaScript 點擊「立即領取紅包」成功")
-            else:
-                # JS 失敗時用 CGEvent 點擊（需要螢幕）
-                click_in_browser_window(match[0], match[1], bounds, scale, browser_name, target_url)
+            logger.info(f"✅ 在 {browser_name} 模板比對到「立即領取紅包」按鈕（第 {attempt + 1} 次）")
+            click_in_browser_window(match[0], match[1], bounds, scale, browser_name, target_url)
             claimed = True
             break
 
@@ -818,24 +911,26 @@ def _do_auto_click(target_url=""):
             time.sleep(AUTOCLICK_RETRY_INTERVAL)
             continue
 
-        # 直接點擊彈窗中心（「開」按鈕在內容區域正中間，左邊有 sidebar 所以偏右）
-        h, w = win_img.shape[:2]
-        # 左邊 sidebar 約佔視窗 17% 寬度，「開」在剩餘區域的中心
-        sidebar_ratio = 0.17
-        content_center_x = int(w * (sidebar_ratio + (1 - sidebar_ratio) / 2))
-        center_y = int(h * 0.59)
-        center_x = content_center_x
+        # JS 點擊優先——彈窗 DOM 出現後即成功，找不到就重試等彈窗
+        if click_via_javascript(browser_name, "open", target_url):
+            save_debug_screenshot(win_img, "open_found")
+            logger.info(f"✅ JavaScript 點擊「開」成功（第 {attempt + 1} 次）")
+            logger.info("🎉 紅包已自動領取完成！")
+            return
 
-        save_debug_screenshot(win_img, "open_found")
-        logger.info(f"✅ 點擊「開」按鈕位置：視窗中心 ({center_x},{center_y})")
-        # 優先用 JavaScript 點擊（不需要螢幕）
-        js_ok = click_via_javascript(browser_name, "open")
-        if js_ok:
-            logger.info("   ✅ JavaScript 點擊「開」成功")
-        else:
-            # JS 失敗時用 CGEvent 點擊（需要螢幕）
-            click_in_browser_window(center_x, center_y, bounds, scale, browser_name, target_url)
-        logger.info("🎉 紅包已自動領取完成！")
+        logger.info(f"   第 {attempt + 1} 次未找到「開」按鈕（等待彈窗出現）")
+        time.sleep(AUTOCLICK_RETRY_INTERVAL)
+
+    # JS 重試全部失敗，最後手段：點擊彈窗中心（「開」按鈕在視窗內容正中央偏下）
+    win_img, bounds, browser_name = get_browser_window_screenshot(target_url)
+    if win_img is not None:
+        h, w = win_img.shape[:2]
+        center_x = int(w * 0.5)
+        center_y = int(h * 0.59)
+        save_debug_screenshot(win_img, "open_fallback")
+        logger.info(f"⚠️  JS 未找到「開」，改點視窗中心 ({center_x},{center_y})")
+        click_in_browser_window(center_x, center_y, bounds, scale, browser_name, target_url)
+        logger.info("🎉 紅包已自動領取完成（CGEvent 中心點擊）")
         return
 
     logger.warning("⚠️  未找到瀏覽器視窗來點擊「開」按鈕")
@@ -846,7 +941,7 @@ def start_monitor():
     processed_urls = set()
     processed_tokens = set()
     logger.info("\n" + "=" * 50)
-    logger.info("🚀 LINE QR Code 自動偵測監控已啟動 (v2.6)")
+    logger.info("🚀 LINE QR Code 自動偵測監控已啟動 (v2.7)")
     logger.info(f"� 日誌檔案: {log_file}")
     logger.info("�📍 已自動處理 Retina 螢幕解析度")
     logger.info("🔧 使用多種影像前處理方法提高辨識率")
@@ -900,12 +995,15 @@ def start_monitor():
                 # 處理所有視窗的截圖
                 current_urls = set()
                 for frame, window_id, bounds in frames:
+                    # 畫面沒變就跳過偵測（已處理過的 URL 由 processed_urls 去重）
+                    if _frame_unchanged(window_id, frame):
+                        continue
                     # 使用增強的 QR code 偵測
                     urls = detect_qrcodes(frame, save_debug=save_debug_next)
                     current_urls.update(urls)
 
-                    # OCR 偵測文字連結
-                    text_urls = detect_text_links(window_id, bounds)
+                    # OCR 偵測文字連結（重用同一張截圖）
+                    text_urls = detect_text_links(frame)
                     current_urls.update(text_urls)
                     
                 save_debug_next = False  # 只儲存第一次的調試影像
