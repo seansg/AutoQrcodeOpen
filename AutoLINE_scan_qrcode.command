@@ -1,6 +1,6 @@
 #!/Users/sean/.asdf/installs/python/3.11.0/bin/python3
 # -*- coding: utf-8 -*-
-# Version: 2.7
+# Version: 2.8
 
 import os
 import sys
@@ -12,6 +12,8 @@ import argparse
 import glob
 import tempfile
 import threading
+import gc
+import objc
 from datetime import datetime
 
 # ────────────────────────────────────────────
@@ -57,11 +59,18 @@ parser.add_argument(
     help="每 N 秒短暫激活 LINE 以刷新訊息 (預設: 10, 0 = 停用)",
 )
 parser.add_argument(
+    "--no-refresh",
+    action="store_true",
+    help="不切換/不激活 LINE 到前景",
+)
+parser.add_argument(
     "--scan-dia",
     action="store_true",
     help="同時掃描 Dia 瀏覽器視窗是否有 QR code (預設: 只掃 LINE)",
 )
 args = parser.parse_args()
+if args.no_refresh:
+    args.refresh_interval = 0
 
 # 設定 logging
 script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -124,11 +133,13 @@ logger.addHandler(console_handler)
 sys.stdout.reconfigure(line_buffering=True)
 sys.stderr.reconfigure(line_buffering=True)
 
+_ZXING_AVAILABLE = False
+_PYZBAR_AVAILABLE = False
+
 try:
     import Quartz
     import cv2
     import numpy as np
-    from pyzbar.pyzbar import decode, ZBarSymbol
 except ImportError as e:
     logger.info(f"📦 正在安裝必要套件... (錯誤: {e})")
     subprocess.check_call(
@@ -138,24 +149,36 @@ except ImportError as e:
             "pip",
             "install",
             "opencv-python",
-            "pyzbar",
             "pyobjc-framework-Quartz",
             "numpy",
         ]
     )
-    logger.info("✅ 安裝完成,重新載入模組...")
-    try:
-        import Quartz
-        import cv2
-        import numpy as np
-        from pyzbar.pyzbar import decode, ZBarSymbol
+    import Quartz
+    import cv2
+    import numpy as np
 
-        logger.info("✅ 模組載入成功!")
-    except ImportError as e2:
-        logger.error(f"❌ 模組載入失敗: {e2}")
-        logger.error("💡 提示:pyzbar 需要系統安裝 zbar 函式庫")
-        logger.error("   請執行: brew install zbar")
-        sys.exit(1)
+# 載入 zxing-cpp（現代 C++ 高效能 QR 解碼器，辨識率遠優於傳統 zbar）
+try:
+    import zxingcpp
+    _ZXING_AVAILABLE = True
+    logger.info("✅ zxing-cpp QR 解碼引擎已載入")
+except ImportError:
+    try:
+        logger.info("📦 正在安裝 zxing-cpp...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "zxing-cpp"])
+        import zxingcpp
+        _ZXING_AVAILABLE = True
+        logger.info("✅ zxing-cpp QR 解碼引擎安裝成功")
+    except Exception as e:
+        logger.warning(f"⚠️  zxing-cpp 無法載入: {e}")
+
+# 載入 pyzbar 作為備用引擎
+try:
+    from pyzbar.pyzbar import decode, ZBarSymbol
+    _PYZBAR_AVAILABLE = True
+    logger.info("✅ pyzbar QR 解碼引擎已載入")
+except Exception as e:
+    logger.warning(f"⚠️  pyzbar 載入失敗 (已啟用 zxing-cpp 主要引擎): {e}")
 
 
 # 載入 Vision framework（macOS 原生 OCR）
@@ -532,30 +555,61 @@ def activate_line_for_refresh():
 
 
 def detect_qrcodes(frame, save_debug=False):
-    """偵測 QR codes,支援多種影像處理方法"""
+    """偵測 QR codes，支援 zxing-cpp（高辨識率）、pyzbar 及多種影像前處理方法"""
     all_urls = set()
 
-    # 先嘗試原始彩色影像
-    decoded_objs = decode(frame, symbols=[ZBarSymbol.QRCODE])
-    if decoded_objs:
-        logger.info(f"   ✅ 原始影像偵測到 {len(decoded_objs)} 個 QR codes")
-        for obj in decoded_objs:
-            all_urls.add(obj.data.decode("utf-8"))
-        # 如果原始影像就偵測到了，直接返回（早期退出優化）
-        return all_urls
+    # 1. 優先使用 zxing-cpp 直接解碼（速度約 2~10ms，且對高密度、微縮、手機截圖 QR 辨識極佳）
+    if _ZXING_AVAILABLE:
+        try:
+            results = zxingcpp.read_barcodes(frame, formats=zxingcpp.BarcodeFormat.QRCode)
+            for r in results:
+                if r.valid and r.text:
+                    all_urls.add(r.text)
+            if all_urls:
+                logger.info(f"   ✅ zxing 原始影像偵測到 {len(all_urls)} 個 QR codes")
+                return all_urls
+        except Exception as e:
+            logger.debug(f"zxing 偵測例外: {e}")
 
-    # 嘗試前處理後的影像
+    # 2. 嘗試 pyzbar 原始影像
+    if _PYZBAR_AVAILABLE:
+        try:
+            decoded_objs = decode(frame, symbols=[ZBarSymbol.QRCODE])
+            if decoded_objs:
+                logger.info(f"   ✅ pyzbar 原始影像偵測到 {len(decoded_objs)} 個 QR codes")
+                for obj in decoded_objs:
+                    all_urls.add(obj.data.decode("utf-8"))
+                return all_urls
+        except Exception as e:
+            logger.debug(f"pyzbar 偵測例外: {e}")
+
+    # 3. 嘗試前處理後的影像
     processed_frames = preprocess_image(frame)
     for i, processed in enumerate(processed_frames):
-        decoded_objs = decode(processed, symbols=[ZBarSymbol.QRCODE])
-        if decoded_objs:
-            logger.info(
-                f"   ✅ 前處理方法 {i+1} 偵測到 {len(decoded_objs)} 個 QR codes"
-            )
-            for obj in decoded_objs:
-                all_urls.add(obj.data.decode("utf-8"))
-            # 找到 QR code 後立即返回（早期退出優化）
-            return all_urls
+        if _ZXING_AVAILABLE:
+            try:
+                results = zxingcpp.read_barcodes(processed, formats=zxingcpp.BarcodeFormat.QRCode)
+                for r in results:
+                    if r.valid and r.text:
+                        all_urls.add(r.text)
+                if all_urls:
+                    logger.info(f"   ✅ zxing 前處理方法 {i+1} 偵測到 {len(all_urls)} 個 QR codes")
+                    return all_urls
+            except Exception:
+                pass
+
+        if _PYZBAR_AVAILABLE:
+            try:
+                decoded_objs = decode(processed, symbols=[ZBarSymbol.QRCODE])
+                if decoded_objs:
+                    logger.info(
+                        f"   ✅ pyzbar 前處理方法 {i+1} 偵測到 {len(decoded_objs)} 個 QR codes"
+                    )
+                    for obj in decoded_objs:
+                        all_urls.add(obj.data.decode("utf-8"))
+                    return all_urls
+            except Exception:
+                pass
 
     # 儲存調試影像
     if save_debug and len(all_urls) == 0:
@@ -941,7 +995,7 @@ def start_monitor():
     processed_urls = set()
     processed_tokens = set()
     logger.info("\n" + "=" * 50)
-    logger.info("🚀 LINE QR Code 自動偵測監控已啟動 (v2.7)")
+    logger.info("🚀 LINE QR Code 自動偵測監控已啟動 (v2.8)")
     logger.info(f"� 日誌檔案: {log_file}")
     logger.info("�📍 已自動處理 Retina 螢幕解析度")
     logger.info("🔧 使用多種影像前處理方法提高辨識率")
@@ -965,108 +1019,113 @@ def start_monitor():
 
     try:
         while True:
-            check_count += 1
-            current_time = time.monotonic()
+            with objc.autorelease_pool():
+                check_count += 1
+                current_time = time.monotonic()
 
-            # 每 10 秒輸出一次狀態
-            if current_time - last_status_time >= 10:
-                logger.info(
-                    f"⏱️  運行中... (已檢查 {check_count} 次, 已處理 {len(processed_urls)} 個 QR codes)"
-                )
-                if consecutive_failures > 0:
-                    logger.warning(f"⚠️  連續 {consecutive_failures} 次無法截取視窗")
-                last_status_time = current_time
+                # 每 10 秒輸出一次狀態
+                if current_time - last_status_time >= 10:
+                    logger.info(
+                        f"⏱️  運行中... (已檢查 {check_count} 次, 已處理 {len(processed_urls)} 個 QR codes)"
+                    )
+                    if consecutive_failures > 0:
+                        logger.warning(f"⚠️  連續 {consecutive_failures} 次無法截取視窗")
+                    last_status_time = current_time
 
-            # 定期激活 LINE 以刷新訊息（解決 LINE 在背景時訊息卡住問題）
-            if args.refresh_interval > 0 and current_time - last_refresh_time >= args.refresh_interval:
-                if get_system_idle_time() > IDLE_THRESHOLD:
-                    activate_line_for_refresh()
-                    last_refresh_time = time.monotonic()
+                # 定期激活 LINE 以刷新訊息（解決 LINE 在背景時訊息卡住問題）
+                if args.refresh_interval > 0 and current_time - last_refresh_time >= args.refresh_interval:
+                    if get_system_idle_time() > IDLE_THRESHOLD:
+                        activate_line_for_refresh()
+                        last_refresh_time = time.monotonic()
 
-            # 每 5 秒檢查一次系統錯誤對話框
-            if current_time - last_dismiss_time >= 5 and not _claiming_in_progress:
-                dismiss_system_dialogs()
-                last_dismiss_time = current_time
+                # 每 5 秒檢查一次系統錯誤對話框
+                if current_time - last_dismiss_time >= 5 and not _claiming_in_progress:
+                    dismiss_system_dialogs()
+                    last_dismiss_time = current_time
 
-            frames = get_line_window_image()
-            if frames is not None:
-                consecutive_failures = 0  # 重置失敗計數
-                
-                # 處理所有視窗的截圖
-                current_urls = set()
-                for frame, window_id, bounds in frames:
-                    # 畫面沒變就跳過偵測（已處理過的 URL 由 processed_urls 去重）
-                    if _frame_unchanged(window_id, frame):
-                        continue
-                    # 使用增強的 QR code 偵測
-                    urls = detect_qrcodes(frame, save_debug=save_debug_next)
-                    current_urls.update(urls)
-
-                    # OCR 偵測文字連結（重用同一張截圖）
-                    text_urls = detect_text_links(frame)
-                    current_urls.update(text_urls)
+                frames = get_line_window_image()
+                if frames is not None:
+                    consecutive_failures = 0  # 重置失敗計數
                     
-                save_debug_next = False  # 只儲存第一次的調試影像
+                    # 處理所有視窗的截圖
+                    current_urls = set()
+                    for frame, window_id, bounds in frames:
+                        # 畫面沒變就跳過偵測（已處理過的 URL 由 processed_urls 去重）
+                        if _frame_unchanged(window_id, frame):
+                            continue
+                        # 使用增強的 QR code 偵測
+                        urls = detect_qrcodes(frame, save_debug=save_debug_next)
+                        current_urls.update(urls)
 
-                # 找出新出現且從未處理過的 QR codes
-                new_urls = current_urls - processed_urls
-                for url in new_urls:
-                    # 用 redPacketToken 去重（同一紅包 URL 參數順序可能不同）
-                    import re as _re
-                    _token_match = _re.search(r'redPacketToken=([A-Za-z0-9]+)', url, _re.IGNORECASE)
-                    if _token_match and _token_match.group(1) in processed_tokens:
+                        # OCR 偵測文字連結（重用同一張截圖）
+                        text_urls = detect_text_links(frame)
+                        current_urls.update(text_urls)
+                        
+                    save_debug_next = False  # 只儲存第一次的調試影像
+
+                    # 找出新出現且從未處理過的 QR codes
+                    new_urls = current_urls - processed_urls
+                    for url in new_urls:
+                        # 用 redPacketToken 去重（同一紅包 URL 參數順序可能不同）
+                        import re as _re
+                        _token_match = _re.search(r'redPacketToken=([A-Za-z0-9]+)', url, _re.IGNORECASE)
+                        if _token_match and _token_match.group(1) in processed_tokens:
+                            processed_urls.add(url)
+                            continue
+                        # 記錄原始 URL 避免重複處理
                         processed_urls.add(url)
-                        continue
-                    # 記錄原始 URL 避免重複處理
-                    processed_urls.add(url)
-                    if _token_match:
-                        processed_tokens.add(_token_match.group(1))
-                    # 修正 pionexapp.com → pionex.com（前者是 app deep link，桌面瀏覽器會黑畫面）
-                    url = url.replace("pionexapp.com", "pionex.com")
-                    logger.info(f"🎯 偵測到新連結: {url}")
+                        if _token_match:
+                            processed_tokens.add(_token_match.group(1))
+                        # 修正 pionexapp.com → pionex.com（前者是 app deep link，桌面瀏覽器會黑畫面）
+                        url = url.replace("pionexapp.com", "pionex.com")
+                        logger.info(f"🎯 偵測到新連結: {url}")
 
-                    # 只處理派網紅包連結
-                    if "pionex" not in url.lower() or "redpackettoken" not in url.lower():
-                        logger.info(f"   ⏭️  非派網紅包連結，跳過: {url}")
-                        continue
-                    
-                    # 發送系統通知
-                    notification_title = "LINE QR Code 監控"
-                    notification_message = f"偵測到 QR Code"
-                    subprocess.run([
-                        'osascript', '-e',
-                        f'display notification "{notification_message}" with title "{notification_title}"'
-                    ], capture_output=True)
-                    
-                    # 使用系統預設瀏覽器開啟連結（優先嘗試 Safari，失敗則用預設）
-                    opened = False
-                    for browser_app in ["Safari", None]:
-                        try:
-                            if browser_app:
-                                subprocess.run(['open', '-a', browser_app, url], check=True, capture_output=True)
-                                logger.info(f"✅ 已在 {browser_app} 開啟: {url}")
-                            else:
-                                webbrowser.open(url)
-                                logger.info(f"✅ 已用系統預設瀏覽器開啟: {url}")
-                            opened = True
-                            break
-                        except (subprocess.CalledProcessError, FileNotFoundError):
-                            if browser_app:
-                                logger.debug(f"⚠️  {browser_app} 無法使用，改用系統預設瀏覽器")
-                    if opened:
-                        # 在背景執行緒自動點擊紅包按鈕，不阻塞監控迴圈
-                        threading.Thread(
-                            target=auto_click_pionex_buttons,
-                            args=(url,),
-                            daemon=True,
-                        ).start()
+                        # 只處理派網紅包連結
+                        if "pionex" not in url.lower() or "redpackettoken" not in url.lower():
+                            logger.info(f"   ⏭️  非派網紅包連結，跳過: {url}")
+                            continue
+                        
+                        # 發送系統通知
+                        notification_title = "LINE QR Code 監控"
+                        notification_message = f"偵測到 QR Code"
+                        subprocess.run([
+                            'osascript', '-e',
+                            f'display notification "{notification_message}" with title "{notification_title}"'
+                        ], capture_output=True)
+                        
+                        # 使用系統預設瀏覽器開啟連結（優先嘗試 Safari，失敗則用預設）
+                        opened = False
+                        for browser_app in ["Safari", None]:
+                            try:
+                                if browser_app:
+                                    subprocess.run(['open', '-a', browser_app, url], check=True, capture_output=True)
+                                    logger.info(f"✅ 已在 {browser_app} 開啟: {url}")
+                                else:
+                                    webbrowser.open(url)
+                                    logger.info(f"✅ 已用系統預設瀏覽器開啟: {url}")
+                                opened = True
+                                break
+                            except (subprocess.CalledProcessError, FileNotFoundError):
+                                if browser_app:
+                                    logger.debug(f"⚠️  {browser_app} 無法使用，改用系統預設瀏覽器")
+                        if opened:
+                            # 在背景執行緒自動點擊紅包按鈕，不阻塞監控迴圈
+                            threading.Thread(
+                                target=auto_click_pionex_buttons,
+                                args=(url,),
+                                daemon=True,
+                            ).start()
 
-                previous_urls = current_urls
-            else:
-                consecutive_failures += 1
-                # 只在第一次失敗時記錄,避免日誌過多
-                if consecutive_failures == 1:
-                    logger.debug("未找到 LINE 視窗或截圖失敗")
+                    previous_urls = current_urls
+                else:
+                    consecutive_failures += 1
+                    # 只在第一次失敗時記錄,避免日誌過多
+                    if consecutive_failures == 1:
+                        logger.debug("未找到 LINE 視窗或截圖失敗")
+
+            # 每 100 次循環手動強制 GC 釋放 Python 垃圾
+            if check_count % 100 == 0:
+                gc.collect()
 
             # 檢查運行時間
             if args.run_duration > 0:
@@ -1090,52 +1149,4 @@ def start_monitor():
 
 
 if __name__ == "__main__":
-    # 自動重啟模式：每 MONITOR_RESTART_INTERVAL 秒重啟一次
-    RESTART_INTERVAL = MONITOR_RESTART_INTERVAL
-    
-    # 如果沒有指定 run-duration，則使用自動重啟模式
-    if args.run_duration == 0:
-        logger.info(f"🔄 啟用自動重啟模式：每 {MONITOR_RESTART_INTERVAL // 60} 分鐘重啟一次")
-        restart_count = 0
-        
-        while True:
-            restart_count += 1
-            logger.info(f"\n{'='*50}")
-            logger.info(f"🔄 第 {restart_count} 次啟動")
-            logger.info(f"{'='*50}\n")
-            
-            # 發送啟動通知
-            notification_title = "LINE QR Code 監控"
-            notification_message = f"監控已啟動"
-            subprocess.run([
-                'osascript', '-e',
-                f'display notification "{notification_message}" with title "{notification_title}"'
-            ], capture_output=True)
-            
-            # 設定本次運行時間為 30 分鐘
-            args.run_duration = RESTART_INTERVAL
-            
-            try:
-                start_monitor()
-            except Exception as e:
-                logger.error(f"❌ 監控過程發生錯誤: {e}")
-                import traceback
-                logger.error(traceback.format_exc())
-            
-            # 發送系統通知
-            notification_title = "LINE QR Code 監控"
-            notification_message = f"重啟..."
-            subprocess.run([
-                'osascript', '-e',
-                f'display notification "{notification_message}" with title "{notification_title}"'
-            ], capture_output=True)
-            
-            # 重啟前等待 2 秒
-            logger.info("⏳ 2 秒後重啟...")
-            time.sleep(2)
-            
-            # 重置 run_duration 以便下次循環
-            args.run_duration = 0
-    else:
-        # 使用者指定了 run-duration，只執行一次
-        start_monitor()
+    start_monitor()

@@ -2,6 +2,7 @@
 # 啟動 LINE QR Code 監控（使用 launchd）
 # 用法：
 #   ./start              只掃 LINE
+#   ./start --no-refresh 不把 LINE 切換到前景刷新
 #   ./start --scan-dia   同時掃 Dia 瀏覽器
 # 傳給 ./start 的參數會被加進 plist 的 ProgramArguments。
 

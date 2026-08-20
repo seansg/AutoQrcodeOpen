@@ -1,6 +1,6 @@
 # SPEC — LINE QR Code 自動偵測監控 + Pionex 紅包自動領取
 
-- **版本**：v2.7
+- **版本**：v2.8
 - **主程式**：`AutoLINE_scan_qrcode.command`（Python 3.11，單檔腳本，約 1000 行）
 - **平台**：macOS（依賴 Quartz / Vision / AppleScript，不可跨平台）
 - **執行模式**：長駐背景程序（launchd KeepAlive）或前台直接執行
@@ -27,7 +27,7 @@
 │    └── 主程序（每 MONITOR_RESTART_INTERVAL 秒自我重啟）   │
 │          └── 監控主迴圈（每 0.5 秒一輪）                  │
 │                ├── LINE 視窗截圖（Quartz CGWindowList）  │
-│                ├── QR code 解碼（pyzbar + OpenCV 前處理）│
+│                ├── QR code 解碼（zxing-cpp + pyzbar + 前處理）│
 │                ├── OCR 文字連結偵測（Vision framework）  │
 │                ├── URL 去重與過濾（redPacketToken）      │
 │                ├── 開啟瀏覽器（Safari 優先）             │
@@ -43,7 +43,7 @@
 | 類別 | 套件 / 工具 | 用途 |
 |------|------------|------|
 | 截圖 | pyobjc-framework-Quartz | CGWindowList 視窗截圖（免 screencapture 權限對話框） |
-| QR 解碼 | pyzbar（系統需 `brew install zbar`） | QR code 解碼 |
+| QR 解碼 | zxing-cpp (主要), pyzbar (備用) | 高速、高密度/微縮 QR code 解碼 |
 | 影像處理 | opencv-python、numpy | 前處理、模板比對 |
 | OCR | macOS Vision framework（objc 動態載入） | 偵測純文字紅包連結 |
 | 自動化 | osascript（AppleScript）、Quartz CGEvent | 激活應用、JS 注入點擊、滑鼠模擬 |
@@ -68,12 +68,13 @@
 
 偵測策略（早期退出：任一步驟成功即返回）：
 
-1. 原始彩色影像直接以 pyzbar 解碼（限定 `QRCODE` symbol）。
-2. 失敗則做前處理後逐一解碼：
+1. **zxing-cpp 原始影像解碼**（v2.8 新增）：現代 C++ 引擎，耗時約 2~10ms，對群組聊天手機截圖中的微縮、高密度、模糊 QR code 辨識率極佳。
+2. **pyzbar 原始影像解碼**（備用引擎）：限定 `QRCODE` symbol。
+3. 失敗則做前處理後逐一解碼（依序嘗試 zxing-cpp 與 pyzbar）：
    - 灰階
    - 2 倍放大（INTER_CUBIC）
    - 放大後自適應二值化（Gaussian, block=11, C=2）
-3. 全部失敗且 `save_debug=True` 時，將原圖與各前處理影像存到 `debug_screenshots/`（僅程式啟動後第一輪）。
+4. 全部失敗且 `save_debug=True` 時，將原圖與各前處理影像存到 `debug_screenshots/`（僅程式啟動後第一輪）。
 
 ### 3.3 OCR 文字連結偵測（`detect_text_links`）
 

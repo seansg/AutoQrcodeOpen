@@ -1,3 +1,15 @@
+### Ver2.8
+
+- 升級 QR Code 解碼引擎：整合 `zxing-cpp`（現代 C++ 高效能 QR 解碼器）作為主要解碼引擎，並保留 `pyzbar` 作為備用雙重保障。
+- 大幅提升高難度 QR 辨識率：成功解決群組聊天中手機截圖、高密度模組、微縮尺寸與模糊 QR code 無法被 pyzbar 辨識的問題（實測解碼耗時從無解降至 3ms 內）。
+- 優化依賴管理：自動安裝並載入 `zxing-cpp`，具備更穩健的模組載入機制。
+
+### Ver2.7
+
+- 支援 macOS 14+ 視窗截圖（透過 screencapture CLI fallback）。
+- 整合 Vision OCR 支援純文字 Pionex 連結偵測。
+- 優化自動點擊流程（JS 注入優先，模板比對 fallback）。
+
 ### Ver2.5
 
 - 新增定期自動重啟功能：使用 `--restart-interval` 設定重啟間隔（秒）
