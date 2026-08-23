@@ -755,7 +755,7 @@ def make_https_redirect_url(target_url):
 
 
 def send_line_login_card(login_qr_url):
-    """發送包含點擊按鈕與 QR Code 的 LINE 互動卡片訊息 (Buttons Template)"""
+    """發送文字說明 + 高清 QR Code 圖片，讓使用者在 LINE 點開直接使用『掃描行動條碼』一秒授權"""
     channel_token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
     user_id = os.environ.get("LINE_USER_ID", "").strip()
 
@@ -768,8 +768,7 @@ def send_line_login_card(login_qr_url):
         import urllib.request
         try:
             encoded_qr = urllib.parse.quote(login_qr_url)
-            img_url = f"https://api.qrserver.com/v1/create-qr-code/?size=500x500&data={encoded_qr}"
-            redirect_link = make_https_redirect_url(login_qr_url)
+            img_url = f"https://api.qrserver.com/v1/create-qr-code/?size=600x600&data={encoded_qr}"
 
             url = "https://api.line.me/v2/bot/message/push"
             headers = {
@@ -780,44 +779,29 @@ def send_line_login_card(login_qr_url):
                 "to": user_id,
                 "messages": [
                     {
-                        "type": "template",
-                        "altText": "⚠️ 【Pionex 派網】登入已過期，請點此授權登入",
-                        "template": {
-                            "type": "buttons",
-                            "thumbnailImageUrl": img_url,
-                            "imageAspectRatio": "square",
-                            "imageSize": "contain",
-                            "imageBackgroundColor": "#FFFFFF",
-                            "title": "Pionex 14 天登入過期",
-                            "text": "請點擊下方按鈕一鍵跳轉 App 授權登入，或直接掃描上方 QR 碼",
-                            "actions": [
-                                {
-                                    "type": "uri",
-                                    "label": "📱 點此一鍵登入 App",
-                                    "uri": redirect_link
-                                },
-                                {
-                                    "type": "uri",
-                                    "label": "🔗 前往派網登入網頁",
-                                    "uri": "https://www.pionex.com/zh-TW/sign"
-                                }
-                            ]
-                        }
+                        "type": "text",
+                        "text": (
+                            "⚠️ 【Pionex 派網】Safari 登入已過期（滿 14 天限制）！\n\n"
+                            "📱 手機 1 秒快速授權（Method 1）：\n"
+                            "1. 點擊下方 QR Code 圖片\n"
+                            "2. 點擊畫面角落「⚲ 掃描行動條碼」（或長按圖片掃描）\n"
+                            "3. 在派網 App 按下「確認網頁登入」即可！"
+                        )
+                    },
+                    {
+                        "type": "image",
+                        "originalContentUrl": img_url,
+                        "previewImageUrl": img_url
                     }
                 ]
             }
             req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=8) as response:
                 if response.status == 200:
-                    logger.info("📲 [LINE 推播] 登入按鈕卡片推播成功！")
+                    logger.info("📲 [LINE 推播] 登入 QR Code 圖片推播發送成功！")
                     return True
         except Exception as e:
-            logger.debug(f"📲 [LINE 推播] 登入卡片發送失敗: {e}")
-            # 若卡片發送失敗，自動降級為一般圖文訊息
-            send_line_push_notification(
-                f"⚠️ 【Pionex 派網】Safari 登入已過期（滿 14 天）！\n\n🔗 授權連結：\n{login_qr_url}",
-                image_url=f"https://api.qrserver.com/v1/create-qr-code/?size=500x500&data={urllib.parse.quote(login_qr_url)}"
-            )
+            logger.debug(f"📲 [LINE 推播] 發送失敗: {e}")
         return False
 
     threading.Thread(target=_push, daemon=True).start()
