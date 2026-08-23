@@ -1,3 +1,16 @@
+### Ver3.0
+
+- 登入過期自動提取 QR Code 推播至 LINE：當偵測到 Pionex 登入過期或開啟紅包未登入時，自動在 Safari 打開登入頁面（`https://www.pionex.com/zh-TW/sign`），即時解碼頁面上的登入 QR Code（`pionex://login/...`），並將登入授權連結直接推播到使用者的手機 LINE，方便在手機 App 一鍵授權登入。
+- 登入頁面 QR Code 自動刷新：若登入頁面上的 QR Code 逾時過期，自動點擊「立即刷新」並重新抓取有效 QR Code。
+
+### Ver2.9
+
+- 新增 Pionex 每日登入狀態巡檢：定時檢查 Safari 中的 Pionex 登入狀態（預設每 24 小時巡檢一次，可自訂 `--login-check-interval`），防止 14 天強制過期掉登入。
+- 未登入持續提醒機制（`--unlogged-retry-interval`）：當處於未登入狀態時，縮短檢查間隔為每 5 分鐘持續巡檢並發出警報提醒，直到使用者完成登入為止；登入成功後自動恢復 24 小時巡檢週期並發送確認通知。
+- 登入過期常駐浮動橫幅（HUD Panel）：未登入時於螢幕右上角彈出原生常駐毛玻璃提示橫幅，附帶「前往 Safari 登入」按鈕，直到登入後自動銷毀。
+- 整合 LINE Messaging API 遠端推播：支援透過 `.env` 設定 `LINE_CHANNEL_ACCESS_TOKEN` 與 `LINE_USER_ID`，登入過期、領取紅包、登入恢復時即時推播手機通知。
+- 紅包領取頁面未登入防呆檢測：當開啟紅包頁面跳轉至 `/sign`、`/login` 或需要登入時，自動觸發即時告警並中止無效重試，同時將 Safari 置前。
+
 ### Ver2.8
 
 - 升級 QR Code 解碼引擎：整合 `zxing-cpp`（現代 C++ 高效能 QR 解碼器）作為主要解碼引擎，並保留 `pyzbar` 作為備用雙重保障。

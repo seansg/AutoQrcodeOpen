@@ -1,6 +1,6 @@
 #!/Users/sean/.asdf/installs/python/3.11.0/bin/python3
 # -*- coding: utf-8 -*-
-# Version: 2.8
+# Version: 3.0
 
 import os
 import sys
@@ -25,12 +25,31 @@ AUTOCLICK_RETRY_INTERVAL   = 0.3   # 找不到按鈕時每次重試的間隔秒�
 AUTOCLICK_MAX_RETRIES      = 15    # 每個按鈕最多重試次數
 MONITOR_RESTART_INTERVAL   = 3600  # 自動重啟間隔秒數（預設 3600 = 每小時）
 IDLE_THRESHOLD             = 10    # 系統閒置超過此秒數才刷新 LINE
+DAILY_LOGIN_CHECK_INTERVAL = 86400 # 每日登入狀態巡檢間隔秒數（預設 86400 = 24 小時）
+UNLOGGED_RETRY_INTERVAL    = 300   # 未登入時重複提醒間隔秒數（預設 300 = 5 分鐘）
 # ────────────────────────────────────────────
 
 # 修正 zbar 系統路徑
 os.environ["DYLD_LIBRARY_PATH"] = "/opt/homebrew/opt/zbar/lib:" + os.environ.get(
     "DYLD_LIBRARY_PATH", ""
 )
+
+# 載入 .env 檔案中的環境變數
+script_dir = os.path.dirname(os.path.abspath(__file__))
+env_file = os.path.join(script_dir, ".env")
+if os.path.exists(env_file):
+    try:
+        with open(env_file, "r", encoding="utf-8") as _f:
+            for _line in _f:
+                _line = _line.strip()
+                if not _line or _line.startswith("#") or "=" not in _line:
+                    continue
+                _k, _v = _line.split("=", 1)
+                _k, _v = _k.strip(), _v.strip().strip("'\"")
+                if _k and _k not in os.environ:
+                    os.environ[_k] = _v
+    except Exception:
+        pass
 
 # 解析命令列參數
 parser = argparse.ArgumentParser(description="LINE QR Code 自動偵測監控")
@@ -59,6 +78,30 @@ parser.add_argument(
     help="每 N 秒短暫激活 LINE 以刷新訊息 (預設: 10, 0 = 停用)",
 )
 parser.add_argument(
+    "--login-check-interval",
+    type=int,
+    default=DAILY_LOGIN_CHECK_INTERVAL,
+    help="每 N 秒檢查一次 Safari Pionex 登入狀態 (預設: 86400 = 24小時, 0 = 停用)",
+)
+parser.add_argument(
+    "--unlogged-retry-interval",
+    type=int,
+    default=UNLOGGED_RETRY_INTERVAL,
+    help="未登入時重複提醒的間隔秒數 (預設: 300 = 5分鐘)",
+)
+parser.add_argument(
+    "--line-token",
+    type=str,
+    default=os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", ""),
+    help="LINE Messaging API Channel Access Token (亦可設定於 .env)",
+)
+parser.add_argument(
+    "--line-user-id",
+    type=str,
+    default=os.environ.get("LINE_USER_ID", ""),
+    help="接收推播訊息的 LINE User ID (亦可設定於 .env)",
+)
+parser.add_argument(
     "--no-refresh",
     action="store_true",
     help="不切換/不激活 LINE 到前景",
@@ -71,9 +114,12 @@ parser.add_argument(
 args = parser.parse_args()
 if args.no_refresh:
     args.refresh_interval = 0
+if args.line_token:
+    os.environ["LINE_CHANNEL_ACCESS_TOKEN"] = args.line_token
+if args.line_user_id:
+    os.environ["LINE_USER_ID"] = args.line_user_id
 
 # 設定 logging
-script_dir = os.path.dirname(os.path.abspath(__file__))
 logs_dir = os.path.join(script_dir, "logs")
 
 # 建立 logs 資料夾
@@ -523,6 +569,381 @@ def dismiss_system_dialogs():
         pass
 
 
+_login_banner_process = None
+
+
+def show_persistent_login_banner(title="Pionex 14 天登入已過期", message="Safari 登入態已失效，請重新登入！"):
+    """在螢幕右上角彈出常駐提示橫幅（不自動消失，直到手動點擊或登入成功）"""
+    global _login_banner_process
+    if _login_banner_process is not None and _login_banner_process.poll() is None:
+        return  # 已經在顯示中
+    
+    script = f"""
+import sys
+import subprocess
+from AppKit import (
+    NSApplication, NSPanel, NSTextField, NSButton,
+    NSColor, NSScreen, NSFont, NSVisualEffectView,
+    NSFloatingWindowLevel, NSBezelStyleRounded,
+    NSMakeRect, NSWindowStyleMaskBorderless, NSWindowCollectionBehaviorCanJoinAllSpaces,
+    NSVisualEffectMaterialHUDWindow, NSVisualEffectBlendingModeBehindWindow,
+    NSObject
+)
+
+app = NSApplication.sharedApplication()
+screen = NSScreen.mainScreen()
+screen_frame = screen.frame()
+w, h = 360, 90
+x = screen_frame.size.width - w - 20
+y = screen_frame.size.height - h - 35
+
+panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+    NSMakeRect(x, y, w, h),
+    NSWindowStyleMaskBorderless,
+    2,
+    False
+)
+panel.setLevel_(NSFloatingWindowLevel)
+panel.setOpaque_(False)
+panel.setBackgroundColor_(NSColor.clearColor())
+panel.setHasShadow_(True)
+panel.setCollectionBehavior_(NSWindowCollectionBehaviorCanJoinAllSpaces)
+
+vfx = NSVisualEffectView.alloc().initWithFrame_(NSMakeRect(0, 0, w, h))
+vfx.setMaterial_(NSVisualEffectMaterialHUDWindow)
+vfx.setBlendingMode_(NSVisualEffectBlendingModeBehindWindow)
+vfx.setWantsLayer_(True)
+vfx.layer().setCornerRadius_(14.0)
+vfx.layer().setMasksToBounds_(True)
+
+icon = NSTextField.alloc().initWithFrame_(NSMakeRect(14, h - 48, 40, 36))
+icon.setStringValue_("⚠️")
+icon.setFont_(NSFont.systemFontOfSize_(26))
+icon.setBezeled_(False)
+icon.setDrawsBackground_(False)
+icon.setEditable_(False)
+icon.setSelectable_(False)
+vfx.addSubview_(icon)
+
+title_lbl = NSTextField.alloc().initWithFrame_(NSMakeRect(58, h - 34, 280, 22))
+title_lbl.setStringValue_("{title}")
+title_lbl.setFont_(NSFont.boldSystemFontOfSize_(14))
+title_lbl.setTextColor_(NSColor.whiteColor())
+title_lbl.setBezeled_(False)
+title_lbl.setDrawsBackground_(False)
+title_lbl.setEditable_(False)
+title_lbl.setSelectable_(False)
+vfx.addSubview_(title_lbl)
+
+msg_lbl = NSTextField.alloc().initWithFrame_(NSMakeRect(58, h - 56, 285, 20))
+msg_lbl.setStringValue_("{message}")
+msg_lbl.setFont_(NSFont.systemFontOfSize_(12))
+msg_lbl.setTextColor_(NSColor.colorWithWhite_alpha_(0.85, 1.0))
+msg_lbl.setBezeled_(False)
+msg_lbl.setDrawsBackground_(False)
+msg_lbl.setEditable_(False)
+msg_lbl.setSelectable_(False)
+vfx.addSubview_(msg_lbl)
+
+btn = NSButton.alloc().initWithFrame_(NSMakeRect(w - 145, 10, 130, 24))
+btn.setTitle_("前往 Safari 登入")
+btn.setBezelStyle_(NSBezelStyleRounded)
+
+class ButtonHandler(NSObject):
+    def action_(self, sender):
+        subprocess.run(["osascript", "-e", 'tell application "Safari" to activate'])
+        sys.exit(0)
+
+handler = ButtonHandler.alloc().init()
+btn.setTarget_(handler)
+btn.setAction_("action:")
+vfx.addSubview_(btn)
+
+close_btn = NSButton.alloc().initWithFrame_(NSMakeRect(w - 200, 10, 50, 24))
+close_btn.setTitle_("關閉")
+close_btn.setBezelStyle_(NSBezelStyleRounded)
+
+class CloseHandler(NSObject):
+    def action_(self, sender):
+        sys.exit(0)
+
+c_handler = CloseHandler.alloc().init()
+close_btn.setTarget_(c_handler)
+close_btn.setAction_("action:")
+vfx.addSubview_(close_btn)
+
+panel.contentView().addSubview_(vfx)
+panel.makeKeyAndOrderFront_(None)
+app.run()
+"""
+    try:
+        _login_banner_process = subprocess.Popen([sys.executable, "-c", script])
+    except Exception as e:
+        logger.debug(f"啟動常駐橫幅失敗: {e}")
+
+
+def dismiss_persistent_login_banner():
+    """關閉常駐登入提示橫幅（例如當登入成功時）"""
+    global _login_banner_process
+    if _login_banner_process is not None and _login_banner_process.poll() is None:
+        try:
+            _login_banner_process.terminate()
+            _login_banner_process = None
+        except Exception:
+            pass
+
+
+def send_line_push_notification(text, image_url=None):
+    """透過 LINE Messaging API 發送推播訊息到手機（支援文字與 QR Code 圖片）"""
+    channel_token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+    user_id = os.environ.get("LINE_USER_ID", "").strip()
+
+    if not channel_token or not user_id:
+        return False
+
+    def _push():
+        import json
+        import urllib.request
+        try:
+            url = "https://api.line.me/v2/bot/message/push"
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {channel_token}"
+            }
+            messages = [
+                {
+                    "type": "text",
+                    "text": text
+                }
+            ]
+            if image_url:
+                messages.append({
+                    "type": "image",
+                    "originalContentUrl": image_url,
+                    "previewImageUrl": image_url
+                })
+            body = {
+                "to": user_id,
+                "messages": messages
+            }
+            req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=8) as response:
+                if response.status == 200:
+                    logger.info(f"📲 [LINE 推播] 訊息發送成功: {text[:30]}...")
+                    return True
+        except Exception as e:
+            logger.debug(f"📲 [LINE 推播] 發送失敗: {e}")
+        return False
+
+    # 背景執行緒發送，不阻塞監控迴圈
+    threading.Thread(target=_push, daemon=True).start()
+    return True
+
+
+def get_pionex_sign_qrcode_url():
+    """在 Safari 開啟/切換至 Pionex 登入頁面 (https://www.pionex.com/zh-TW/sign)，並提取登入 QR Code 連結"""
+    import base64
+    import numpy as np
+    import cv2
+
+    script = '''
+    tell application "Safari"
+        set pionexTab to missing value
+        repeat with w in windows
+            repeat with t in tabs of w
+                if (URL of t) contains "pionex.com" then
+                    set pionexTab to t
+                    exit repeat
+                end if
+            end repeat
+            if pionexTab is not missing value then exit repeat
+        end repeat
+        
+        if pionexTab is missing value then
+            if (count of windows) = 0 then
+                make new document with properties {URL:"https://www.pionex.com/zh-TW/sign"}
+            else
+                tell front window
+                    set pionexTab to make new tab with properties {URL:"https://www.pionex.com/zh-TW/sign"}
+                end tell
+            end if
+            delay 3
+        else
+            -- 強制重整以取得剛生成、時效最長的新 QR Code
+            set URL of pionexTab to "https://www.pionex.com/zh-TW/sign"
+            delay 2.5
+        end if
+        
+        -- 若頁面上有「立即刷新」，點擊後等待 1.5 秒讓 canvas 重新繪製
+        set refreshScript to "(() => {
+            let refreshBtn = Array.from(document.querySelectorAll('button, div, span, a')).find(e => (e.innerText || '').trim() === '立即刷新');
+            if (refreshBtn) {
+                refreshBtn.click();
+                return 'REFRESHED';
+            }
+            return 'ALREADY_FRESH';
+        })()"
+        set refRes to (do JavaScript refreshScript in pionexTab)
+        if refRes is "REFRESHED" then
+            delay 1.5
+        end if
+        
+        set grabScript to "(() => {
+            let canvas = document.querySelector('canvas');
+            if (canvas) {
+                return canvas.toDataURL('image/png');
+            }
+            return 'NO_CANVAS';
+        })()"
+        
+        return (do JavaScript grabScript in pionexTab)
+    end tell
+    '''
+    try:
+        res = subprocess.run(['osascript', '-e', script], capture_output=True, text=True, timeout=15)
+        data_url = res.stdout.strip()
+        if not data_url.startswith("data:image"):
+            return None
+        
+        b64_data = data_url.split(",", 1)[1]
+        img_bytes = base64.b64decode(b64_data)
+        nparr = np.frombuffer(img_bytes, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+        
+        # 優先用 zxing-cpp 解碼
+        if zxingcpp:
+            results = zxingcpp.read_barcodes(img)
+            for r in results:
+                if r.text:
+                    return r.text.strip()
+        
+        # 備用 pyzbar
+        if pyzbar:
+            decoded = pyzbar.decode(img)
+            for d in decoded:
+                if d.data:
+                    return d.data.decode("utf-8", errors="ignore").strip()
+    except Exception as e:
+        logger.debug(f"提取 Pionex 登入 QR Code 失敗: {e}")
+    return None
+
+
+def check_pionex_login_status(notify_on_success=True, bring_to_front_if_expired=False):
+    """檢查 Safari 中 Pionex 的登入狀態（偵測是否因滿 14 天被強制登出）。
+    回傳 True (已登入), False (未登入/已過期), None (無法檢查或 Safari 未啟動)"""
+    import json
+    try:
+        script = '''
+        tell application "System Events"
+            set isRunning to (exists (processes where name is "Safari"))
+        end tell
+        if not isRunning then
+            return "SAFARI_NOT_RUNNING"
+        end if
+
+        tell application "Safari"
+            set pionexTab to missing value
+            repeat with w in windows
+                repeat with t in tabs of w
+                    if (URL of t) contains "pionex.com" then
+                        set pionexTab to t
+                        exit repeat
+                    end if
+                end repeat
+                if pionexTab is not missing value then exit repeat
+            end repeat
+            
+            set checkScript to "(() => { let tokenStr = localStorage.getItem('key_account_token'); let hasValidToken = false; if (tokenStr) { try { let parsed = JSON.parse(tokenStr); if (parsed) { let accessObj = parsed.access; let refreshObj = parsed.refresh; let token = (accessObj && typeof accessObj === 'object') ? accessObj.token : (typeof accessObj === 'string' ? accessObj : null); let expireAt = (accessObj && accessObj.expireAt) ? accessObj.expireAt : ((refreshObj && refreshObj.expireAt) ? refreshObj.expireAt : null); let nowSec = Math.floor(Date.now() / 1000); let notExpired = (!expireAt || expireAt > nowSec); if (token && token.length > 20 && notExpired) { hasValidToken = true; } else if (refreshObj && refreshObj.token && (!refreshObj.expireAt || refreshObj.expireAt > nowSec)) { hasValidToken = true; } } } catch(e) {} } return JSON.stringify({ isUserLoggedIn: hasValidToken, url: location.href }); })()"
+            
+            if pionexTab is not missing value then
+                return (do JavaScript checkScript in pionexTab)
+            else
+                if (count of windows) = 0 then
+                    make new document with properties {URL:"https://www.pionex.com/zh-TW/balance/red-packet"}
+                    delay 3
+                    set res to (do JavaScript checkScript in current tab of front window)
+                    close front window
+                    return res
+                else
+                    tell front window
+                        set newTab to make new tab with properties {URL:"https://www.pionex.com/zh-TW/balance/red-packet"}
+                        delay 3
+                        set res to (do JavaScript checkScript in newTab)
+                        close newTab
+                        return res
+                    end tell
+                end if
+            end if
+        end tell
+        '''
+        res = subprocess.run(['osascript', '-e', script], capture_output=True, text=True, timeout=15)
+        out = res.stdout.strip()
+        if not out or 'syntax error' in res.stderr:
+            logger.debug(f"登入巡檢 AppleScript 失敗: {res.stderr}")
+            return None
+        if out == 'SAFARI_NOT_RUNNING':
+            logger.debug("Safari 尚未啟動，跳過本次登入巡檢")
+            return None
+
+        data = json.loads(out)
+        is_logged_in = data.get('isUserLoggedIn', False)
+        
+        if is_logged_in:
+            dismiss_persistent_login_banner()
+            logger.info("✅ [每日巡檢] Pionex 登入狀態正常（已登入）")
+            if notify_on_success:
+                subprocess.run([
+                    'osascript', '-e',
+                    'display notification "✅ Pionex 登入狀態正常（已登入）" with title "Pionex 登入巡檢"'
+                ], capture_output=True)
+                send_line_push_notification("✅ 【Pionex 派網】登入狀態正常（已完成登入），紅包自動領取已就緒！")
+            return True
+        else:
+            logger.warning("⚠️  [每日巡檢] Pionex 登入已過期（已滿 14 天限制）或尚未登入！")
+            try:
+                subprocess.run(['afplay', '/System/Library/Sounds/Ping.aiff'], timeout=3)
+            except Exception:
+                pass
+            # 彈出常駐於右上角的提示橫幅（不自動消失）
+            show_persistent_login_banner()
+            
+            # 在 Safari 開啟登入頁面並提取 QR Code 推播至 LINE
+            login_qr_url = get_pionex_sign_qrcode_url()
+            if login_qr_url:
+                import urllib.parse
+                encoded_qr = urllib.parse.quote(login_qr_url)
+                qr_img_url = f"https://api.qrserver.com/v1/create-qr-code/?size=500x500&data={encoded_qr}"
+                logger.info(f"📲 已提取登入 QR Code 連結並生成圖片: {login_qr_url}")
+                line_msg = (
+                    "⚠️ 【Pionex 派網】Safari 登入已過期（滿 14 天）！\n\n"
+                    "已為您自動在 Safari 開啟登入頁面。\n\n"
+                    "📱 手機快速登入方式：\n"
+                    "1. 點擊下方 QR Code 圖片\n"
+                    "2. 點擊 LINE 內建「掃描條碼」圖示（或存入相簿用 Pionex App「掃一掃」選擇該圖片）\n"
+                    "3. 在 Pionex App 按下「確認網頁登入」即可！"
+                )
+                send_line_push_notification(line_msg, image_url=qr_img_url)
+            else:
+                line_msg = (
+                    "⚠️ 【Pionex 派網】Safari 登入狀態已過期（滿 14 天限制）或未登入！\n\n"
+                    "已為您自動在 Safari 開啟登入頁面，請盡快完成登入以避免漏領 LINE 紅包：\n"
+                    "🔗 https://www.pionex.com/zh-TW/sign"
+                )
+                send_line_push_notification(line_msg)
+            
+            if bring_to_front_if_expired:
+                try:
+                    subprocess.run(['osascript', '-e', 'tell application "Safari" to activate'], timeout=3)
+                except Exception:
+                    pass
+            return False
+    except Exception as e:
+        logger.debug(f"登入巡檢例外: {e}")
+        return None
+
+
 def activate_line_for_refresh():
     """將 LINE 帶到前台並模擬微小滑鼠移動以強制刷新訊息。"""
     if _claiming_in_progress:
@@ -735,11 +1156,28 @@ def click_via_javascript(browser_name, button_type, target_url=""):
     注意：Safari 需在「開發者」選單啟用「允許來自 Apple 事件的 JavaScript」"""
     if button_type == "claim":
         js_code = ("(function() {"
+            "var tokenStr = localStorage.getItem('key_account_token');"
+            "var hasValidToken = false;"
+            "if (tokenStr) {"
+            "  try {"
+            "    var parsed = JSON.parse(tokenStr);"
+            "    if (parsed && ((parsed.access && parsed.access.token) || (parsed.refresh && parsed.refresh.token))) {"
+            "      hasValidToken = true;"
+            "    }"
+            "  } catch(e) {}"
+            "}"
+            "var url = window.location.href;"
+            "var isAuthPage = url.indexOf('/sign') !== -1 || url.indexOf('/login') !== -1 || url.indexOf('/register') !== -1;"
+            "if (isAuthPage && !hasValidToken) {"
+            "  return 'login_required';"
+            "}"
             "var btns = document.querySelectorAll('button, div[class*=\"btn\"], div[class*=\"button\"], a');"
             "for (var i = 0; i < btns.length; i++) {"
-            "var text = btns[i].innerText || btns[i].textContent || '';"
-            "if (text.includes('立即') && (text.includes('領取') || text.includes('紅包'))) {"
-            "btns[i].click(); return 'clicked: ' + text; }}"
+            "  var text = btns[i].innerText || btns[i].textContent || '';"
+            "  if (text.includes('立即') && (text.includes('領取') || text.includes('紅包'))) {"
+            "    btns[i].click(); return 'clicked: ' + text;"
+            "  }"
+            "}"
             "return 'not found';})()")
     else:
         js_code = ("(function() {"
@@ -800,6 +1238,8 @@ def click_via_javascript(browser_name, button_type, target_url=""):
             logger.warning(f"⚠️  {browser_name} 未啟用 AppleScript JS，將 fallback 到 CGEvent 點擊")
             return False
         logger.info(f"   🔧 JavaScript 點擊結果: {output}")
+        if "login_required" in output.lower():
+            return "login_required"
         if "clicked" in output.lower():
             return True
     except Exception as e:
@@ -927,7 +1367,42 @@ def _do_auto_click(target_url=""):
 
         # 每次重試都先嘗試 JS 點擊——頁面載入完成後 DOM 就緒即成功，
         # 不受載入中黑畫面影響，也不會誤點
-        if click_via_javascript(browser_name, "claim", target_url):
+        js_claim_res = click_via_javascript(browser_name, "claim", target_url)
+        if js_claim_res == "login_required":
+            logger.error("❌ 偵測到 Pionex 尚未登入或 14 天 Session 已過期（已跳轉至登入頁面）！")
+            try:
+                subprocess.run(['afplay', '/System/Library/Sounds/Ping.aiff'], timeout=3)
+            except Exception:
+                pass
+            subprocess.run([
+                'osascript', '-e',
+                'display notification "⚠️ Pionex 登入已過期（滿14天）！請立即在 Safari 登入以領取紅包" with title "LINE 派網紅包" sound name "Ping"'
+            ], capture_output=True)
+            show_persistent_login_banner()
+            login_qr_url = get_pionex_sign_qrcode_url()
+            if login_qr_url:
+                import urllib.parse
+                encoded_qr = urllib.parse.quote(login_qr_url)
+                qr_img_url = f"https://api.qrserver.com/v1/create-qr-code/?size=500x500&data={encoded_qr}"
+                send_line_push_notification(
+                    "⚠️ 【Pionex 派網】開啟紅包時偵測到尚未登入！\n\n"
+                    "📱 手機快速登入方式：\n"
+                    "1. 點擊下方 QR Code 圖片\n"
+                    "2. 點擊 LINE 內建「掃描條碼」圖示（或存入相簿用 Pionex App「掃一掃」選擇該圖片）\n"
+                    "3. 在 Pionex App 按下「確認網頁登入」即可！",
+                    image_url=qr_img_url,
+                )
+            else:
+                send_line_push_notification(
+                    "⚠️ 【Pionex 派網】開啟紅包時偵測到尚未登入！請在 Safari 完成登入：\n"
+                    "🔗 https://www.pionex.com/zh-TW/sign"
+                )
+            try:
+                subprocess.run(['osascript', '-e', 'tell application "Safari" to activate'], timeout=3)
+            except Exception:
+                pass
+            return
+        elif js_claim_res is True:
             logger.info(f"✅ JavaScript 點擊「立即領取紅包」成功（第 {attempt + 1} 次）")
             claimed = True
             break
@@ -970,6 +1445,7 @@ def _do_auto_click(target_url=""):
             save_debug_screenshot(win_img, "open_found")
             logger.info(f"✅ JavaScript 點擊「開」成功（第 {attempt + 1} 次）")
             logger.info("🎉 紅包已自動領取完成！")
+            send_line_push_notification(f"🎉 【Pionex 派網】已自動領取紅包！\n時間: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
             return
 
         logger.info(f"   第 {attempt + 1} 次未找到「開」按鈕（等待彈窗出現）")
@@ -985,6 +1461,7 @@ def _do_auto_click(target_url=""):
         logger.info(f"⚠️  JS 未找到「開」，改點視窗中心 ({center_x},{center_y})")
         click_in_browser_window(center_x, center_y, bounds, scale, browser_name, target_url)
         logger.info("🎉 紅包已自動領取完成（CGEvent 中心點擊）")
+        send_line_push_notification(f"🎉 【Pionex 派網】已自動領取紅包（中心點擊）！\n時間: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         return
 
     logger.warning("⚠️  未找到瀏覽器視窗來點擊「開」按鈕")
@@ -995,7 +1472,7 @@ def start_monitor():
     processed_urls = set()
     processed_tokens = set()
     logger.info("\n" + "=" * 50)
-    logger.info("🚀 LINE QR Code 自動偵測監控已啟動 (v2.8)")
+    logger.info("🚀 LINE QR Code 自動偵測監控已啟動 (v3.0)")
     logger.info(f"� 日誌檔案: {log_file}")
     logger.info("�📍 已自動處理 Retina 螢幕解析度")
     logger.info("🔧 使用多種影像前處理方法提高辨識率")
@@ -1004,16 +1481,33 @@ def start_monitor():
         logger.info(f"🔄 每 {args.refresh_interval} 秒自動激活 LINE 刷新訊息")
     else:
         logger.info("⚠️  已停用自動刷新 LINE (LINE 需在前台才能更新訊息)")
+    if args.login_check_interval > 0:
+        logger.info(f"🛡️  Pionex 登入巡檢已啟用 (每 {args.login_check_interval // 3600 if args.login_check_interval >= 3600 else args.login_check_interval} {'小時' if args.login_check_interval >= 3600 else '秒'}檢查一次)")
+    if os.environ.get("LINE_CHANNEL_ACCESS_TOKEN") and os.environ.get("LINE_USER_ID"):
+        logger.info("📲 LINE Messaging API 手機推播已啟用")
+    else:
+        logger.info("ℹ️  LINE 手機推播未啟用 (可在 .env 設定 LINE_CHANNEL_ACCESS_TOKEN 與 LINE_USER_ID)")
     if args.run_duration > 0:
         logger.info(f"⏱️  設定運行時間限制: {args.run_duration} 秒")
     logger.info("⏱️  截圖超時設定: 3 秒")
     logger.info("=" * 50 + "\n")
+
+    # 發送啟動系統通知
+    try:
+        subprocess.run([
+            'osascript', '-e',
+            'display notification "LINE QR Code 監控已啟動並運行中" with title "LINE QR Code 監控"'
+        ], capture_output=True)
+    except Exception:
+        pass
 
     check_count = 0
     start_time = time.monotonic()
     last_status_time = start_time
     last_refresh_time = start_time - args.refresh_interval  # 啟動時立即刷新一次
     last_dismiss_time = start_time
+    last_login_check_time = start_time - args.login_check_interval + 5  # 啟動 5 秒後執行第一次登入巡檢
+    pionex_is_logged_in = True  # 記錄當前 Pionex 登入狀態
     save_debug_next = True  # 第一次儲存調試影像
     consecutive_failures = 0  # 連續失敗次數
 
@@ -1031,6 +1525,21 @@ def start_monitor():
                     if consecutive_failures > 0:
                         logger.warning(f"⚠️  連續 {consecutive_failures} 次無法截取視窗")
                     last_status_time = current_time
+
+                # 登入狀態巡檢：已登入時每 24 小時檢查；若未登入則每 5 分鐘持續巡檢並重複提醒！
+                current_check_interval = args.login_check_interval if pionex_is_logged_in else args.unlogged_retry_interval
+                if args.login_check_interval > 0 and current_time - last_login_check_time >= current_check_interval:
+                    if not _claiming_in_progress:
+                        prev_login_state = pionex_is_logged_in
+                        check_res = check_pionex_login_status(
+                            notify_on_success=(prev_login_state is False),
+                            bring_to_front_if_expired=True,
+                        )
+                        if check_res is True:
+                            pionex_is_logged_in = True
+                        elif check_res is False:
+                            pionex_is_logged_in = False
+                        last_login_check_time = time.monotonic()
 
                 # 定期激活 LINE 以刷新訊息（解決 LINE 在背景時訊息卡住問題）
                 if args.refresh_interval > 0 and current_time - last_refresh_time >= args.refresh_interval:

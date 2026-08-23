@@ -23,3 +23,4 @@ launchctl load "$PLIST"
 
 echo "✅ 監控已啟動${*:+（參數：$*）}"
 launchctl list | grep qrcode
+osascript -e 'display notification "LINE QR Code 監控服務已啟動" with title "LINE QR Code 監控"' 2>/dev/null

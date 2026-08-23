@@ -1,7 +1,7 @@
 # SPEC — LINE QR Code 自動偵測監控 + Pionex 紅包自動領取
 
-- **版本**：v2.8
-- **主程式**：`AutoLINE_scan_qrcode.command`（Python 3.11，單檔腳本，約 1000 行）
+- **版本**：v3.0
+- **主程式**：`AutoLINE_scan_qrcode.command`（Python 3.11，單檔腳本，約 1300 行）
 - **平台**：macOS（依賴 Quartz / Vision / AppleScript，不可跨平台）
 - **執行模式**：長駐背景程序（launchd KeepAlive）或前台直接執行
 
@@ -165,12 +165,27 @@
 
 - 每 5 秒（非領取中）檢查 `UserNotificationCenter` 的視窗，自動點擊「好」/「OK」按鈕，處理如「無法連接 SeaniPad」等干擾對話框。
 
-### 3.9 自我重啟機制
+### 3.9 Pionex 登入狀態巡檢與過期告警（v2.9/v3.0）
+
+- **每日定期巡檢（`check_pionex_login_status`）**：
+  - 透過 Safari AppleScript 檢查 Pionex 登入 Token（`KEY_SIGNED`、`key_account_token`）與當前 URL / DOM。
+  - 預設每 `--login-check-interval`（24 小時）自動巡檢一次。
+- **未登入持續提醒（Persistent Alert）**：
+  - 若偵測到 14 天過期掉登入（或尚未登入），巡檢間隔自動切換為每 `--unlogged-retry-interval`（預設 5 分鐘）持續巡檢、播放警報音並彈出常駐毛玻璃提示橫幅，直到使用者完成登入。
+  - 使用者完成登入後，自動發出登入成功通知，並恢復 24 小時定期巡檢週期。
+- **登入過期自動提取 QR Code 推播至 LINE（v3.0 新增）**：
+  - 當偵測到登入失效時，自動在 Safari 開啟登入頁面（`https://www.pionex.com/zh-TW/sign`）。
+  - 自動從頁面 `<canvas>` 提取登入 QR Code 並以 `zxing-cpp` 解碼為 App 授權深層連結（`pionex://login/...`）。
+  - 透過 LINE Messaging API 將登入 QR 碼授權網址與網頁連結即時推播至使用者手機，方便在手機端快速授權登入。
+- **領取時未登入防呆**：
+  - 開啟紅包連結後若頁面跳轉至 `/sign`、`/login` 或需要登入，自動中止盲目重試，並發出高優先級通知將 Safari 置前與推播登入 QR 連結至 LINE。
+
+### 3.10 自我重啟機制
 
 - 未指定 `--run-duration` 時進入自動重啟模式：每輪執行 `MONITOR_RESTART_INTERVAL`（3600s）後結束 `start_monitor()`，等 2 秒重啟（記憶體/狀態歸零），並發系統通知。
 - 配合 launchd `KeepAlive`，程序異常退出也會被重新拉起。
 
-### 3.10 日誌
+### 3.11 日誌
 
 - 同時輸出到 console（launchd 導向 `logs/launchd_stdout.log`）與 `logs/qrcode_monitor_<timestamp>.log`。
 - 啟動時預設清理舊日誌，保留最近 `--keep-logs`（5）個。
@@ -190,6 +205,8 @@
 | `AUTOCLICK_MAX_RETRIES` | 15 | 每個按鈕最大重試次數 |
 | `MONITOR_RESTART_INTERVAL` | 3600s | 自我重啟週期 |
 | `IDLE_THRESHOLD` | 10s | 系統閒置超過此秒數才刷新 LINE |
+| `DAILY_LOGIN_CHECK_INTERVAL` | 86400s | 每日登入狀態巡檢間隔（24小時） |
+| `UNLOGGED_RETRY_INTERVAL` | 300s | 未登入狀態時持續提醒重試間隔（5分鐘） |
 
 ### 4.2 命令列參數
 
@@ -199,6 +216,10 @@
 | `--keep-logs N` | 5 | 保留最近 N 個日誌 |
 | `--run-duration N` | 0 | 執行 N 秒後結束（0 = 自動重啟模式） |
 | `--refresh-interval N` | 10 | 每 N 秒激活 LINE 刷新（0 = 停用） |
+| `--login-check-interval N` | 86400 | 每 N 秒檢查一次 Safari Pionex 登入狀態（0 = 停用） |
+| `--unlogged-retry-interval N` | 300 | 未登入時重複提醒的間隔秒數（預設: 300 = 5分鐘） |
+| `--line-token TOKEN` | .env | LINE Messaging API Channel Access Token |
+| `--line-user-id UID` | .env | 接收推播通知的 LINE User ID |
 
 ---
 
