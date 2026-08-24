@@ -1,6 +1,6 @@
 ### Ver3.0
 
-- 新增 Pionex 背景心跳保持（Keep-Alive）：每 30 分鐘（可自訂 `--heartbeat-interval`）自動透過 Safari 向 Pionex 發送輕量心跳請求，在背景保持 Token 活性並觸發自動刷新，降低 14 天 Session 到期頻率。
+- 新增 Pionex 背景心跳保持（Keep-Alive）：每天（每 24 小時，可自訂 `--heartbeat-interval`）自動透過 Safari 向 Pionex 發送輕量心跳請求，在背景保持 Token 活性並觸發自動刷新，降低 14 天 Session 到期頻率。
 - 登入過期自動提取 QR Code 推播至 LINE：當偵測到 Pionex 登入過期或開啟紅包未登入時，自動在 Safari 打開登入頁面（`https://www.pionex.com/zh-TW/sign`），強制刷新並即時解碼全新 QR Code，將高清條碼圖片推播至手機 LINE，方便在手機端直接長按/掃描授權登入（免手動輸入 Google Authenticator）。
 
 ### Ver2.9

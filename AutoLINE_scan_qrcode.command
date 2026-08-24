@@ -27,7 +27,7 @@ MONITOR_RESTART_INTERVAL   = 3600  # 自動重啟間隔秒數（預設 3600 = �
 IDLE_THRESHOLD             = 10    # 系統閒置超過此秒數才刷新 LINE
 DAILY_LOGIN_CHECK_INTERVAL = 86400 # 每日登入狀態巡檢間隔秒數（預設 86400 = 24 小時）
 UNLOGGED_RETRY_INTERVAL    = 300   # 未登入時重複提醒間隔秒數（預設 300 = 5 分鐘）
-PIONEX_HEARTBEAT_INTERVAL  = 1800  # Pionex 背景心跳保持間隔秒數（預設 1800 = 30 分鐘）
+PIONEX_HEARTBEAT_INTERVAL  = 86400 # Pionex 背景心跳保持間隔秒數（預設 86400 = 24 小時 / 每天）
 # ────────────────────────────────────────────
 
 # 修正 zbar 系統路徑
@@ -94,7 +94,7 @@ parser.add_argument(
     "--heartbeat-interval",
     type=int,
     default=PIONEX_HEARTBEAT_INTERVAL,
-    help="每 N 秒向 Pionex 發送一次心跳請求以保持 Token 活性 (預設: 1800 = 30分鐘, 0 = 停用)",
+    help="每 N 秒向 Pionex 發送一次心跳請求以保持 Token 活性 (預設: 86400 = 24小時/每天, 0 = 停用)",
 )
 parser.add_argument(
     "--line-token",
@@ -1598,7 +1598,8 @@ def start_monitor():
     if args.login_check_interval > 0:
         logger.info(f"🛡️  Pionex 登入巡檢已啟用 (每 {args.login_check_interval // 3600 if args.login_check_interval >= 3600 else args.login_check_interval} {'小時' if args.login_check_interval >= 3600 else '秒'}檢查一次)")
     if args.heartbeat_interval > 0:
-        logger.info(f"💓 Pionex 心跳保持已啟用 (每 {args.heartbeat_interval // 60} 分鐘自動更新 Token 活性)")
+        _hb_str = f"{args.heartbeat_interval // 3600} 小時" if args.heartbeat_interval >= 3600 else f"{args.heartbeat_interval // 60} 分鐘"
+        logger.info(f"💓 Pionex 心跳保持已啟用 (每 {_hb_str}自動更新 Token 活性)")
     if os.environ.get("LINE_CHANNEL_ACCESS_TOKEN") and os.environ.get("LINE_USER_ID"):
         logger.info("📲 LINE Messaging API 手機推播已啟用")
     else:

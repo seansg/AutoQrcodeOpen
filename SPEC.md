@@ -171,7 +171,7 @@
   - 透過 Safari AppleScript 檢查 Pionex 登入 Token（`KEY_SIGNED`、`key_account_token`）與當前 URL / DOM。
   - 預設每 `--login-check-interval`（24 小時）自動巡檢一次。
 - **背景心跳保持（Keep-Alive，v3.0 新增）**：
-  - 預設每 `--heartbeat-interval`（30 分鐘）在 Safari 背景向 Pionex 發送輕量心跳 API 請求，維持 Token 活性並觸發自動刷新，降低 14 天 Session 到期頻率。
+  - 預設每 `--heartbeat-interval`（24 小時 / 每天）在 Safari 背景向 Pionex 發送輕量心跳 API 請求，維持 Token 活性並觸發自動刷新，降低 14 天 Session 到期頻率。
 - **未登入持續提醒（Persistent Alert）**：
   - 若偵測到 14 天過期掉登入（或尚未登入），巡檢間隔自動切換為每 `--unlogged-retry-interval`（預設 5 分鐘）持續巡檢、播放警報音並彈出常駐毛玻璃提示橫幅，直到使用者完成登入。
   - 使用者完成登入後，自動發出登入成功通知，並恢復 24 小時定期巡檢週期。
