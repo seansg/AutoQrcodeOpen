@@ -170,13 +170,15 @@
 - **每日定期巡檢（`check_pionex_login_status`）**：
   - 透過 Safari AppleScript 檢查 Pionex 登入 Token（`KEY_SIGNED`、`key_account_token`）與當前 URL / DOM。
   - 預設每 `--login-check-interval`（24 小時）自動巡檢一次。
+- **背景心跳保持（Keep-Alive，v3.0 新增）**：
+  - 預設每 `--heartbeat-interval`（30 分鐘）在 Safari 背景向 Pionex 發送輕量心跳 API 請求，維持 Token 活性並觸發自動刷新，降低 14 天 Session 到期頻率。
 - **未登入持續提醒（Persistent Alert）**：
   - 若偵測到 14 天過期掉登入（或尚未登入），巡檢間隔自動切換為每 `--unlogged-retry-interval`（預設 5 分鐘）持續巡檢、播放警報音並彈出常駐毛玻璃提示橫幅，直到使用者完成登入。
   - 使用者完成登入後，自動發出登入成功通知，並恢復 24 小時定期巡檢週期。
 - **登入過期自動提取 QR Code 推播至 LINE（v3.0 新增）**：
   - 當偵測到登入失效時，自動在 Safari 開啟登入頁面（`https://www.pionex.com/zh-TW/sign`）。
   - 自動從頁面 `<canvas>` 提取登入 QR Code 並以 `zxing-cpp` 解碼為 App 授權深層連結（`pionex://login/...`）。
-  - 透過 LINE Messaging API 將登入 QR 碼授權網址與網頁連結即時推播至使用者手機，方便在手機端快速授權登入。
+  - 透過 LINE Messaging API 將全新登入 QR Code 圖片即時推播至使用者手機，方便在手機端直接點擊圖片進行條碼掃描授權（免輸入 Google Authenticator）。
 - **領取時未登入防呆**：
   - 開啟紅包連結後若頁面跳轉至 `/sign`、`/login` 或需要登入，自動中止盲目重試，並發出高優先級通知將 Safari 置前與推播登入 QR 連結至 LINE。
 

@@ -27,6 +27,7 @@ MONITOR_RESTART_INTERVAL   = 3600  # 自動重啟間隔秒數（預設 3600 = �
 IDLE_THRESHOLD             = 10    # 系統閒置超過此秒數才刷新 LINE
 DAILY_LOGIN_CHECK_INTERVAL = 86400 # 每日登入狀態巡檢間隔秒數（預設 86400 = 24 小時）
 UNLOGGED_RETRY_INTERVAL    = 300   # 未登入時重複提醒間隔秒數（預設 300 = 5 分鐘）
+PIONEX_HEARTBEAT_INTERVAL  = 1800  # Pionex 背景心跳保持間隔秒數（預設 1800 = 30 分鐘）
 # ────────────────────────────────────────────
 
 # 修正 zbar 系統路徑
@@ -88,6 +89,12 @@ parser.add_argument(
     type=int,
     default=UNLOGGED_RETRY_INTERVAL,
     help="未登入時重複提醒的間隔秒數 (預設: 300 = 5分鐘)",
+)
+parser.add_argument(
+    "--heartbeat-interval",
+    type=int,
+    default=PIONEX_HEARTBEAT_INTERVAL,
+    help="每 N 秒向 Pionex 發送一次心跳請求以保持 Token 活性 (預設: 1800 = 30分鐘, 0 = 停用)",
 )
 parser.add_argument(
     "--line-token",
@@ -808,6 +815,65 @@ def send_line_login_card(login_qr_url):
     return True
 
 
+def send_pionex_heartbeat():
+    """在 Safari 背景向 Pionex 發送輕量心跳請求，保持 Token 活性並觸發自動刷新 (Keep-Alive)"""
+    script = '''
+    tell application "System Events"
+        set isRunning to (exists (processes where name is "Safari"))
+    end tell
+    if not isRunning then
+        return "SAFARI_NOT_RUNNING"
+    end if
+
+    tell application "Safari"
+        set pionexTab to missing value
+        repeat with w in windows
+            repeat with t in tabs of w
+                if (URL of t) contains "pionex.com" then
+                    set pionexTab to t
+                    exit repeat
+                end if
+            end repeat
+            if pionexTab is not missing value then exit repeat
+        end repeat
+        
+        if pionexTab is not missing value then
+            set hbScript to "(() => {
+                let tokenStr = localStorage.getItem('key_account_token');
+                if (!tokenStr) return 'NO_TOKEN';
+                try {
+                    let parsed = JSON.parse(tokenStr);
+                    let accessToken = (parsed.access && typeof parsed.access === 'object') ? parsed.access.token : parsed.access;
+                    if (accessToken) {
+                        fetch('/api/v1/user/info', {
+                            headers: { 'Authorization': 'Bearer ' + accessToken }
+                        }).catch(() => {});
+                        return 'HEARTBEAT_SENT';
+                    }
+                    return 'NO_ACCESS_TOKEN';
+                } catch(e) {
+                    return 'ERROR: ' + e.toString();
+                }
+            })()"
+            return (do JavaScript hbScript in pionexTab)
+        else
+            return "NO_TAB"
+        end if
+    end tell
+    '''
+    try:
+        res = subprocess.run(['osascript', '-e', script], capture_output=True, text=True, timeout=8)
+        out = res.stdout.strip()
+        if out == "HEARTBEAT_SENT":
+            logger.info("💓 [心跳保持] Pionex Token 活性已更新 (Keep-Alive)")
+            return True
+        elif out == "NO_TOKEN" or out == "NO_ACCESS_TOKEN":
+            logger.debug("心跳保持：未在分頁中找到有效 Token")
+    except Exception as e:
+        logger.debug(f"心跳請求失敗: {e}")
+    return False
+
+
 def get_pionex_sign_qrcode_url():
     """在 Safari 開啟/切換至 Pionex 登入頁面 (https://www.pionex.com/zh-TW/sign)，並提取登入 QR Code 連結"""
     import base64
@@ -961,6 +1027,8 @@ def check_pionex_login_status(notify_on_success=True, bring_to_front_if_expired=
         if is_logged_in:
             dismiss_persistent_login_banner()
             logger.info("✅ [每日巡檢] Pionex 登入狀態正常（已登入）")
+            # 立即發送一次心跳以更新 Token 活性
+            send_pionex_heartbeat()
             if notify_on_success:
                 subprocess.run([
                     'osascript', '-e',
@@ -1529,6 +1597,8 @@ def start_monitor():
         logger.info("⚠️  已停用自動刷新 LINE (LINE 需在前台才能更新訊息)")
     if args.login_check_interval > 0:
         logger.info(f"🛡️  Pionex 登入巡檢已啟用 (每 {args.login_check_interval // 3600 if args.login_check_interval >= 3600 else args.login_check_interval} {'小時' if args.login_check_interval >= 3600 else '秒'}檢查一次)")
+    if args.heartbeat_interval > 0:
+        logger.info(f"💓 Pionex 心跳保持已啟用 (每 {args.heartbeat_interval // 60} 分鐘自動更新 Token 活性)")
     if os.environ.get("LINE_CHANNEL_ACCESS_TOKEN") and os.environ.get("LINE_USER_ID"):
         logger.info("📲 LINE Messaging API 手機推播已啟用")
     else:
@@ -1553,6 +1623,7 @@ def start_monitor():
     last_refresh_time = start_time - args.refresh_interval  # 啟動時立即刷新一次
     last_dismiss_time = start_time
     last_login_check_time = start_time - args.login_check_interval + 5  # 啟動 5 秒後執行第一次登入巡檢
+    last_heartbeat_time = start_time  # 記錄上次發送心跳時間
     pionex_is_logged_in = True  # 記錄當前 Pionex 登入狀態
     save_debug_next = True  # 第一次儲存調試影像
     consecutive_failures = 0  # 連續失敗次數
@@ -1586,6 +1657,12 @@ def start_monitor():
                         elif check_res is False:
                             pionex_is_logged_in = False
                         last_login_check_time = time.monotonic()
+
+                # Pionex 心跳保持：每 30 分鐘自動向 Safari 發送輕量心跳以保持 Token 活性
+                if args.heartbeat_interval > 0 and current_time - last_heartbeat_time >= args.heartbeat_interval:
+                    if pionex_is_logged_in and not _claiming_in_progress:
+                        send_pionex_heartbeat()
+                    last_heartbeat_time = time.monotonic()
 
                 # 定期激活 LINE 以刷新訊息（解決 LINE 在背景時訊息卡住問題）
                 if args.refresh_interval > 0 and current_time - last_refresh_time >= args.refresh_interval:
