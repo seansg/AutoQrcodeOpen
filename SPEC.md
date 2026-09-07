@@ -208,7 +208,7 @@
 | `MONITOR_RESTART_INTERVAL` | 3600s | 自我重啟週期 |
 | `IDLE_THRESHOLD` | 10s | 系統閒置超過此秒數才刷新 LINE |
 | `DAILY_LOGIN_CHECK_INTERVAL` | 86400s | 每日登入狀態巡檢間隔（24小時） |
-| `UNLOGGED_RETRY_INTERVAL` | 300s | 未登入狀態時持續提醒重試間隔（5分鐘） |
+| `UNLOGGED_RETRY_INTERVAL` | 60s | 未登入狀態時持續提醒與截取間隔（1分鐘） |
 
 ### 4.2 命令列參數
 

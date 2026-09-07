@@ -26,7 +26,7 @@ AUTOCLICK_MAX_RETRIES      = 15    # 每個按鈕最多重試次數
 MONITOR_RESTART_INTERVAL   = 3600  # 自動重啟間隔秒數（預設 3600 = 每小時）
 IDLE_THRESHOLD             = 10    # 系統閒置超過此秒數才刷新 LINE
 DAILY_LOGIN_CHECK_INTERVAL = 86400 # 每日登入狀態巡檢間隔秒數（預設 86400 = 24 小時）
-UNLOGGED_RETRY_INTERVAL    = 300   # 未登入時重複提醒間隔秒數（預設 300 = 5 分鐘）
+UNLOGGED_RETRY_INTERVAL    = 60    # 未登入時重複提醒與巡檢間隔秒數（預設 60 = 1 分鐘）
 PIONEX_HEARTBEAT_INTERVAL  = 86400 # Pionex 背景心跳保持間隔秒數（預設 86400 = 24 小時 / 每天）
 # ────────────────────────────────────────────
 
@@ -88,7 +88,7 @@ parser.add_argument(
     "--unlogged-retry-interval",
     type=int,
     default=UNLOGGED_RETRY_INTERVAL,
-    help="未登入時重複提醒的間隔秒數 (預設: 300 = 5分鐘)",
+    help="未登入時重複提醒與巡檢重新擷取登入 QR Code 的間隔秒數 (預設: 60 = 1分鐘)",
 )
 parser.add_argument(
     "--heartbeat-interval",
@@ -406,15 +406,11 @@ def get_line_window_image():
             if any(name in owner for name in SCAN_WINDOW_OWNERS):
                 bounds = window.get("kCGWindowBounds", {})
                 win_name = window.get("kCGWindowName", "")
-                # 只掃彈出的聊天視窗（標題=聊天室名稱）。排除：
-                #   無標題 = LINE 的 306x306 隱藏輔助視窗
-                #   標題="LINE" = 主視窗（聯絡人/清單）
-                if not win_name.strip() or win_name == "LINE":
-                    continue
+                # 掃描所有有效視窗（包含 LINE 主視窗與獨立聊天視窗，排除隱藏小元件視窗）
                 if bounds.get("Width", 0) > 340 and bounds.get("Height", 0) > 340:
                     line_windows.append({
                         "window_id": window.get("kCGWindowNumber", 0),
-                        "name": win_name,
+                        "name": win_name if win_name.strip() else "LINE Main",
                         "owner": owner,
                         "bounds": bounds,
                     })
@@ -510,41 +506,91 @@ def detect_text_links(frame):
             return []
 
         found_urls = []
-        for obs in results:
-            text = obs.topCandidates_(1)[0].string()
-            text_clean = text.replace(" ", "").lower()
-            is_match = False
-            if any(v in text_clean for v in ['pionex', '10nex', 'plonex', 'pioncx']):
-                if 'link.pionex' in text_clean or '.com/' in text_clean:
-                    is_match = True
-            if not is_match and 'redpackettoken=' in text_clean:
-                is_match = True
-            if is_match:
-                url = extract_pionex_url(text)
-                if url:
-                    logger.info(f"   🔗 OCR 偵測到連結: {url}")
-                    found_urls.append(url)
+        raw_texts = [obs.topCandidates_(1)[0].string() for obs in results]
+
+        found_urls = []
+        raw_texts = [obs.topCandidates_(1)[0].string() for obs in results]
+
+        # 1. 嘗試組合所有 OCR 文字進行強效模糊修復（針對 Vision OCR 將長網址拆碎或錯認空格的情況）
+        url = extract_pionex_url(raw_texts)
+        if url:
+            logger.info(f"   🔗 OCR 偵測到連結: {url}")
+            found_urls.append(url)
+            return found_urls
+
+        # 2. 備用：單行逐一檢測
+        for text in raw_texts:
+            url = extract_pionex_url([text])
+            if url:
+                logger.info(f"   🔗 OCR 偵測到連結 (單行): {url}")
+                found_urls.append(url)
+
         return found_urls
     except Exception as e:
         logger.debug(f"OCR 例外: {e}")
         return []
 
 
-def extract_pionex_url(ocr_text):
-    """從 OCR 文字中提取 redPacketToken 並重組標準 Pionex 紅包 URL。"""
+def extract_pionex_url(ocr_texts):
+    """從 Vision OCR 文字清單中強效修復並提取完美的 Pionex URL 或重組標準 URL。"""
     import re
     import urllib.parse
-    text = ocr_text.replace(" ", "")
-    m = re.search(r'redPacketToken=([A-Za-z0-9]+)', text)
-    if not m:
-        return None
-    token = m.group(1)
-    r = re.search(r'referral=([A-Za-z0-9_]+)', text)
-    referral = r.group(1) if r else ""
-    params = {"url": "https://www.pionex.com/zh-TW/red-packet", "page": "RedPacket", "redPacketToken": token}
-    if referral:
-        params["referral"] = referral
-    return "https://link.pionex.com/?" + urllib.parse.urlencode(params)
+
+    if isinstance(ocr_texts, str):
+        ocr_texts = [ocr_texts]
+
+    # 拼接所有 OCR 碎片
+    combined = " ".join(ocr_texts)
+
+    # 1. 修正 Vision OCR 對網址與底線常發生的誤認
+    s = combined
+    s = re.sub(r'htt\s*s', 'https', s, flags=re.I)
+    s = re.sub(r'http\s*ionex', 'https://www.pionex', s, flags=re.I)
+    s = re.sub(r'http\s*pionex', 'https://www.pionex', s, flags=re.I)
+    s = re.sub(r'(?<!p)ionex', 'pionex', s, flags=re.I)
+    s = re.sub(r'bonus\s*task\s*id', 'bonus_task_id', s, flags=re.I)
+    s = re.sub(r'red\s*packet\s*token', 'redPacketToken', s, flags=re.I)
+    s = s.replace(" ", "")
+
+    unquoted = urllib.parse.unquote(s)
+    unquoted = re.sub(r'httpionex\.com', 'https://www.pionex.com', unquoted, flags=re.I)
+    unquoted = re.sub(r'https?://(?:www\.)?ionex\.com', 'https://www.pionex.com', unquoted, flags=re.I)
+
+    # A. 優先嘗試擷取完整的 http/https Pionex 網址
+    url_match = re.search(r'https?://(?:link\.|www\.)?pionex\.com[^\s"\'<>]+', unquoted, re.IGNORECASE)
+    if not url_match:
+        url_match = re.search(r'https?://(?:link\.|www\.)?pionex\.com[^\s"\'<>]+', s, re.IGNORECASE)
+
+    if url_match:
+        extracted_url = url_match.group(0)
+        # 只要包含關鍵識別字眼即視為有效派網活動網址
+        if any(k in extracted_url.lower() for k in ['redpackettoken', 'bonus_task_id', 'bonus-claim', 'bullrun']):
+            return extracted_url
+
+    # B. 若未抓到完整網址，嘗試由 redPacketToken 重組
+    m = re.search(r'redPacketToken[=%3D]+([A-Za-z0-9]+)', unquoted, re.IGNORECASE)
+    if m:
+        token = m.group(1)
+        r = re.search(r'referral[=%3D]+([A-Za-z0-9_]+)', unquoted, re.IGNORECASE)
+        referral = r.group(1) if r else ""
+        params = {"url": "https://www.pionex.com/zh-TW/red-packet", "page": "RedPacket", "redPacketToken": token}
+        if referral:
+            params["referral"] = referral
+        return "https://link.pionex.com/?" + urllib.parse.urlencode(params)
+
+    # C. 嘗試由 bonus_task_id 重組
+    b = re.search(r'bonus_task_id[=%3D]+([A-Za-z0-9_]+)', unquoted, re.IGNORECASE)
+    if b:
+        task_id = b.group(1)
+        params = {
+            "url": f"https://www.pionex.com/bonus-claim-landing?bonus_task_id={task_id}",
+            "mUrl": f"https://www.pionex.com/bonus-claim-landing?bonus_task_id={task_id}",
+            "autoJump": "true",
+            "page": "PIONEX",
+        }
+        return "https://link.pionex.com/?" + urllib.parse.urlencode(params)
+
+    return None
 
 
 def dismiss_system_dialogs():
@@ -761,8 +807,67 @@ def make_https_redirect_url(target_url):
     return "https://www.pionex.com/zh-TW/sign"
 
 
-def send_line_login_card(login_qr_url):
-    """發送文字說明 + 高清 QR Code 圖片，讓使用者在 LINE 點開直接使用『掃描行動條碼』一秒授權"""
+def upload_png_to_public_host(png_bytes):
+    """將網頁截取的原始 QR Code PNG 上傳至 catbox/litterbox 公開圖床，供 LINE 訊息直接顯示網頁原圖"""
+    if not png_bytes:
+        return None
+    import json
+    import urllib.request
+
+    # 1. 優先試用 litterbox.catbox.moe (傳回直連可存取的 .png 網址，LINE 最相容)
+    try:
+        boundary = "----WebKitFormBoundary7MA4YWxkTrZu0gW"
+        body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="reqtype"\r\n\r\n'
+            "fileupload\r\n"
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="time"\r\n\r\n'
+            "1h\r\n"
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="fileToUpload"; filename="pionex_qr.png"\r\n'
+            "Content-Type: image/png\r\n\r\n"
+        ).encode("utf-8") + png_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+        req = urllib.request.Request("https://litterbox.catbox.moe/resources/internals/api.php", data=body, headers={
+            "User-Agent": "Mozilla/5.0",
+            "Content-Type": f"multipart/form-data; boundary={boundary}"
+        })
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            direct_url = resp.read().decode("utf-8").strip()
+            if direct_url.startswith("http"):
+                logger.info(f"🖼️  [網頁原圖圖床] Litterbox 上傳成功: {direct_url}")
+                return direct_url
+    except Exception as e:
+        logger.debug(f"🖼️  [網頁原圖圖床] Litterbox 上傳失敗: {e}")
+
+    # 2. 備用 tmpfiles.org
+    try:
+        boundary = "----WebKitFormBoundary7MA4YWxkTrZu0gW"
+        body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="pionex_qr.png"\r\n'
+            "Content-Type: image/png\r\n\r\n"
+        ).encode("utf-8") + png_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+        req = urllib.request.Request("https://tmpfiles.org/api/v1/upload", data=body, headers={
+            "User-Agent": "Mozilla/5.0",
+            "Content-Type": f"multipart/form-data; boundary={boundary}"
+        })
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+            url = res.get("data", {}).get("url", "")
+            if url:
+                direct_url = url.replace("tmpfiles.org/", "tmpfiles.org/dl/")
+                logger.info(f"🖼️  [網頁原圖圖床] Tmpfiles 上傳成功: {direct_url}")
+                return direct_url
+    except Exception as e:
+        logger.debug(f"🖼️  [網頁原圖圖床] Tmpfiles 上傳失敗: {e}")
+    return None
+
+
+def send_line_login_card(target_url="https://www.pionex.com/zh-TW/sign", raw_png_bytes=None):
+    """發送網頁原封不動擷取的登入 QR Code 截圖與開啟 App / 網頁連結至 LINE"""
     channel_token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
     user_id = os.environ.get("LINE_USER_ID", "").strip()
 
@@ -774,38 +879,65 @@ def send_line_login_card(login_qr_url):
         import urllib.parse
         import urllib.request
         try:
-            encoded_qr = urllib.parse.quote(login_qr_url)
-            img_url = f"https://api.qrserver.com/v1/create-qr-code/?size=600x600&data={encoded_qr}"
+            # 將網頁原封不動截取的 PNG 圖片上傳至圖床
+            img_url = upload_png_to_public_host(raw_png_bytes)
+            if not img_url and target_url.startswith("pionex://"):
+                encoded_qr = urllib.parse.quote(target_url)
+                img_url = f"https://api.qrserver.com/v1/create-qr-code/?size=600x600&data={encoded_qr}"
+
+            redirect_link = make_https_redirect_url(target_url) if target_url.startswith("pionex://") else None
 
             url = "https://api.line.me/v2/bot/message/push"
             headers = {
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {channel_token}"
             }
+
+            if redirect_link:
+                text_msg = (
+                    "⚠️ 【Pionex 派網】Safari 登入狀態已過期（滿 14 天限制）！\n\n"
+                    "📱 手機點擊直接開啟 Pionex App 授權：\n"
+                    f"🔗 {redirect_link}\n"
+                    f"📱 或原生 App Scheme 連結：\n"
+                    f"🔗 {target_url}\n\n"
+                    "📷 網頁原始擷取 QR Code 圖片（請用派網 App 掃描）：\n"
+                    "1. 點擊下方來自派網登入頁面的原始 QR Code 圖片\n"
+                    "2. 使用派網 App 掃描功能（或在 LINE 中長按圖片掃描）\n"
+                    "3. 在派網 App 按下「確認網頁登入」即可！"
+                )
+            else:
+                text_msg = (
+                    "⚠️ 【Pionex 派網】Safari 登入狀態已過期（滿 14 天限制）！\n\n"
+                    "📱 網頁登入頁面：\n"
+                    "🔗 https://www.pionex.com/zh-TW/sign\n\n"
+                    "📷 網頁原始擷取 QR Code 圖片（請用派網 App 掃描）：\n"
+                    "1. 點擊下方來自派網登入頁面的原始 QR Code 圖片\n"
+                    "2. 使用派網 App 掃描功能（或在 LINE 中長按圖片掃描）\n"
+                    "3. 在派網 App 按下「確認網頁登入」即可！"
+                )
+
+            messages = [
+                {
+                    "type": "text",
+                    "text": text_msg
+                }
+            ]
+
+            if img_url:
+                messages.append({
+                    "type": "image",
+                    "originalContentUrl": img_url,
+                    "previewImageUrl": img_url
+                })
+
             body = {
                 "to": user_id,
-                "messages": [
-                    {
-                        "type": "text",
-                        "text": (
-                            "⚠️ 【Pionex 派網】Safari 登入已過期（滿 14 天限制）！\n\n"
-                            "📱 手機 1 秒快速授權（Method 1）：\n"
-                            "1. 點擊下方 QR Code 圖片\n"
-                            "2. 點擊畫面角落「⚲ 掃描行動條碼」（或長按圖片掃描）\n"
-                            "3. 在派網 App 按下「確認網頁登入」即可！"
-                        )
-                    },
-                    {
-                        "type": "image",
-                        "originalContentUrl": img_url,
-                        "previewImageUrl": img_url
-                    }
-                ]
+                "messages": messages
             }
             req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=8) as response:
                 if response.status == 200:
-                    logger.info("📲 [LINE 推播] 登入 QR Code 圖片推播發送成功！")
+                    logger.info("📲 [LINE 推播] 網頁原圖截取 QR Code 登入卡片推播成功！")
                     return True
         except Exception as e:
             logger.debug(f"📲 [LINE 推播] 發送失敗: {e}")
@@ -874,11 +1006,9 @@ def send_pionex_heartbeat():
     return False
 
 
-def get_pionex_sign_qrcode_url():
-    """在 Safari 開啟/切換至 Pionex 登入頁面 (https://www.pionex.com/zh-TW/sign)，並提取登入 QR Code 連結"""
+def get_pionex_sign_qrcode_data():
+    """在 Safari 開啟/切換至 Pionex 登入頁面 (https://www.pionex.com/zh-TW/sign)，原封不動截取畫面上顯示的登入 QR Code Canvas 圖片"""
     import base64
-    import numpy as np
-    import cv2
 
     script = '''
     tell application "Safari"
@@ -908,9 +1038,12 @@ def get_pionex_sign_qrcode_url():
             delay 2.5
         end if
         
-        -- 若頁面上有「立即刷新」，點擊後等待 1.5 秒讓 canvas 重新繪製
+        -- 檢測頁面上的 QR Code 是否顯示過期遮罩或「立即刷新」按鈕
         set refreshScript to "(() => {
-            let refreshBtn = Array.from(document.querySelectorAll('button, div, span, a')).find(e => (e.innerText || '').trim() === '立即刷新');
+            let refreshBtn = Array.from(document.querySelectorAll('button, div, span, a, p')).find(e => {
+                let txt = (e.innerText || '').trim();
+                return txt === '立即刷新' || txt === '點擊刷新' || txt === '已過期' || txt.includes('點擊重新載入') || txt.includes('重新整理');
+            });
             if (refreshBtn) {
                 refreshBtn.click();
                 return 'REFRESHED';
@@ -919,13 +1052,21 @@ def get_pionex_sign_qrcode_url():
         })()"
         set refRes to (do JavaScript refreshScript in pionexTab)
         if refRes is "REFRESHED" then
-            delay 1.5
+            delay 2.0
         end if
         
         set grabScript to "(() => {
-            let canvas = document.querySelector('canvas');
-            if (canvas) {
-                return canvas.toDataURL('image/png');
+            let canvases = Array.from(document.querySelectorAll('canvas'));
+            // 尋找登入卡片中當前畫面上可見（top >= 0 且尺寸正常）的 QR Code canvas
+            let visibleCanvas = canvases.find(c => {
+                let rect = c.getBoundingClientRect();
+                return rect.width > 50 && rect.height > 50 && rect.top >= 0 && rect.left >= 0 && rect.top < window.innerHeight;
+            });
+            if (!visibleCanvas && canvases.length > 0) {
+                visibleCanvas = canvases[canvases.length - 1];
+            }
+            if (visibleCanvas) {
+                return visibleCanvas.toDataURL('image/png');
             }
             return 'NO_CANVAS';
         })()"
@@ -934,34 +1075,39 @@ def get_pionex_sign_qrcode_url():
     end tell
     '''
     try:
+        import numpy as np
+        import cv2
         res = subprocess.run(['osascript', '-e', script], capture_output=True, text=True, timeout=15)
-        data_url = res.stdout.strip()
-        if not data_url.startswith("data:image"):
-            return None
-        
-        b64_data = data_url.split(",", 1)[1]
-        img_bytes = base64.b64decode(b64_data)
-        nparr = np.frombuffer(img_bytes, np.uint8)
-        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        if img is None:
-            return None
-        
-        # 優先用 zxing-cpp 解碼
-        if zxingcpp:
-            results = zxingcpp.read_barcodes(img)
-            for r in results:
-                if r.text:
-                    return r.text.strip()
-        
-        # 備用 pyzbar
-        if pyzbar:
-            decoded = pyzbar.decode(img)
-            for d in decoded:
-                if d.data:
-                    return d.data.decode("utf-8", errors="ignore").strip()
+        raw_out = res.stdout.strip()
+        if raw_out.startswith("data:image"):
+            b64_data = raw_out.split(",", 1)[1]
+            img_bytes = base64.b64decode(b64_data)
+            logger.info(f"✅ 已原封不動截取網頁登入 QR Code Canvas 圖片 ({len(img_bytes)} bytes)")
+
+            scheme_url = None
+            if zxingcpp:
+                try:
+                    nparr = np.frombuffer(img_bytes, np.uint8)
+                    img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                    if img is not None:
+                        results = zxingcpp.read_barcodes(img)
+                        for r in results:
+                            if r.text and ("pionex://" in r.text.lower() or "login" in r.text.lower()):
+                                scheme_url = r.text.strip()
+                                break
+                except Exception:
+                    pass
+
+            return scheme_url or "https://www.pionex.com/zh-TW/sign", img_bytes
     except Exception as e:
-        logger.debug(f"提取 Pionex 登入 QR Code 失敗: {e}")
-    return None
+        logger.debug(f"截取網頁 QR Code 圖片失敗: {e}")
+    return "https://www.pionex.com/zh-TW/sign", None
+
+
+def get_pionex_sign_qrcode_url():
+    """相容性函式：僅傳回 Pionex 登入 QR Code URL"""
+    url, _ = get_pionex_sign_qrcode_data()
+    return url
 
 
 def check_pionex_login_status(notify_on_success=True, bring_to_front_if_expired=False):
@@ -1046,9 +1192,9 @@ def check_pionex_login_status(notify_on_success=True, bring_to_front_if_expired=
             show_persistent_login_banner()
             
             # 在 Safari 開啟登入頁面並提取 QR Code，發送一鍵登入按鈕卡片至 LINE
-            login_qr_url = get_pionex_sign_qrcode_url()
+            login_qr_url, raw_png_bytes = get_pionex_sign_qrcode_data()
             if login_qr_url:
-                send_line_login_card(login_qr_url)
+                send_line_login_card(login_qr_url, raw_png_bytes)
             else:
                 line_msg = (
                     "⚠️ 【Pionex 派網】Safari 登入狀態已過期（滿 14 天限制）或未登入！\n\n"
@@ -1503,9 +1649,9 @@ def _do_auto_click(target_url=""):
                 'display notification "⚠️ Pionex 登入已過期（滿14天）！請立即在 Safari 登入以領取紅包" with title "LINE 派網紅包" sound name "Ping"'
             ], capture_output=True)
             show_persistent_login_banner()
-            login_qr_url = get_pionex_sign_qrcode_url()
+            login_qr_url, raw_png_bytes = get_pionex_sign_qrcode_data()
             if login_qr_url:
-                send_line_login_card(login_qr_url)
+                send_line_login_card(login_qr_url, raw_png_bytes)
             else:
                 send_line_push_notification(
                     "⚠️ 【Pionex 派網】開啟紅包時偵測到尚未登入！請在 Safari 完成登入：\n"
@@ -1699,9 +1845,9 @@ def start_monitor():
                     # 找出新出現且從未處理過的 QR codes
                     new_urls = current_urls - processed_urls
                     for url in new_urls:
-                        # 用 redPacketToken 去重（同一紅包 URL 參數順序可能不同）
+                        # 用 redPacketToken 或 bonus_task_id 去重（同一連結參數順序可能不同）
                         import re as _re
-                        _token_match = _re.search(r'redPacketToken=([A-Za-z0-9]+)', url, _re.IGNORECASE)
+                        _token_match = _re.search(r'(?:redPacketToken|bonus_task_id)=([A-Za-z0-9_]+)', url, _re.IGNORECASE)
                         if _token_match and _token_match.group(1) in processed_tokens:
                             processed_urls.add(url)
                             continue
@@ -1713,10 +1859,27 @@ def start_monitor():
                         url = url.replace("pionexapp.com", "pionex.com")
                         logger.info(f"🎯 偵測到新連結: {url}")
 
-                        # 只處理派網紅包連結
-                        if "pionex" not in url.lower() or "redpackettoken" not in url.lower():
-                            logger.info(f"   ⏭️  非派網紅包連結，跳過: {url}")
+                        # 只處理派網紅包或體驗金/任務活動連結
+                        url_lower = url.lower()
+                        is_pionex = "pionex" in url_lower
+                        is_redpacket = "redpackettoken" in url_lower
+                        is_bonus = "bonus_task_id" in url_lower or "bonus-claim" in url_lower or "bonus_claim" in url_lower or "bullrun" in url_lower
+
+                        if not (is_pionex and (is_redpacket or is_bonus)):
+                            logger.info(f"   ⏭️  非派網目標連結 (非紅包/體驗金)，跳過: {url}")
                             continue
+
+                        # 若包含 bonus_task_id，自動正規化為乾淨的桌面版領取網址（避免 Cloudflare 攔截 link.pionex 雜亂參數）
+                        _bonus_token = _re.search(r'bonus_task_id[=%3D]+([A-Za-z0-9_]+)', url, _re.IGNORECASE)
+                        if _bonus_token:
+                            tid = _bonus_token.group(1)
+                            tid = _re.sub(r'futuresidbonus', 'futures_grid_bonus', tid, flags=_re.I)
+                            tid = _re.sub(r'fvturesridbonus', 'futures_grid_bonus', tid, flags=_re.I)
+                            tid = _re.sub(r'^3d', '', tid, flags=_re.I)
+                            if 'futures_grid_bonus' in tid and not tid.startswith('futures_grid_bonus_'):
+                                tid = tid.replace('futures_grid_bonus', 'futures_grid_bonus_')
+                            url = f"https://www.pionex.com/bonus-claim-landing?bonus_task_id={tid}"
+                            logger.info(f"   🎁 已將網址正規化為乾淨桌面版頁面: {url}")
                         
                         # 發送系統通知
                         notification_title = "LINE QR Code 監控"
