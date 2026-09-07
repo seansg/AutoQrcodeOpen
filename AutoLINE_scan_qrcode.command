@@ -109,18 +109,11 @@ parser.add_argument(
     help="接收推播訊息的 LINE User ID (亦可設定於 .env)",
 )
 parser.add_argument(
-    "--no-refresh",
-    action="store_true",
-    help="不切換/不激活 LINE 到前景",
-)
-parser.add_argument(
     "--scan-dia",
     action="store_true",
     help="同時掃描 Dia 瀏覽器視窗是否有 QR code (預設: 只掃 LINE)",
 )
 args = parser.parse_args()
-if args.no_refresh:
-    args.refresh_interval = 0
 if args.line_token:
     os.environ["LINE_CHANNEL_ACCESS_TOKEN"] = args.line_token
 if args.line_user_id:
