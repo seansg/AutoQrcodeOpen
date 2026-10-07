@@ -682,6 +682,23 @@ def extract_pionex_cards_in_frame(frame):
                     out.append(cands[0].string())
             return out
 
+        def _ocr_full_card(img):
+            if img is None:
+                return []
+            ok, pbuf = cv2.imencode(".png", img)
+            if not ok:
+                return []
+            pdata = Foundation.NSData.dataWithBytes_length_(pbuf.tobytes(), len(pbuf))
+            req = VNRecognizeTextRequest.alloc().init()
+            req.setRecognitionLevel_(0)
+            req.setUsesLanguageCorrection_(False)
+            req.setRecognitionLanguages_(['zh-Hant', 'zh-Hans', 'en-US'])
+            hnd = VNImageRequestHandler.alloc().initWithData_options_(pdata, None)
+            if not hnd.performRequests_error_([req], None):
+                return []
+            results = req.results() or []
+            return [c.string() for obs in results for c in obs.topCandidates_(1)]
+
         for c in cnts:
             area = cv2.contourArea(c)
             if area < 8000:
@@ -730,6 +747,13 @@ def extract_pionex_cards_in_frame(frame):
             has_8 = {t for t in card_tokens if len(t) == 8}
             if has_8:
                 card_tokens = has_8
+
+            # 驗證此卡片是否確實為派網紅包卡片（防止遊戲王卡、動態貼圖等橘色非紅包梗圖誤判）
+            if card_tokens:
+                card_texts = " ".join(_ocr_full_card(card))
+                if not re.search(r'(?:紅包|红包|密[語语碼码]|pionex|派[網网])', card_texts, re.IGNORECASE):
+                    logger.debug(f"⚠️ 卡片視覺雖抓到候選代碼 {card_tokens}，但未見紅包相關關鍵字，視為非紅包梗圖/雜訊略過")
+                    card_tokens = set()
 
             # 檢查此卡片是否由大樹熊發送（即使改名，依金光大樹頭像特徵識別）
             is_dsx, dsx_score, dsx_reason = is_dashuxiong_sender(frame, (x, y, w, h))
