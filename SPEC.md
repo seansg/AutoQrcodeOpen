@@ -1,7 +1,7 @@
 # SPEC — LINE QR Code 自動偵測監控 + Pionex 紅包自動領取
 
-- **版本**：v3.0
-- **主程式**：`AutoLINE_scan_qrcode.command`（Python 3.11，單檔腳本，約 1300 行）
+- **版本**：v3.1
+- **主程式**：`AutoLINE_scan_qrcode.command`（Python 3.11，單檔腳本）
 - **平台**：macOS（依賴 Quartz / Vision / AppleScript，不可跨平台）
 - **執行模式**：長駐背景程序（launchd KeepAlive）或前台直接執行
 
@@ -175,12 +175,17 @@
 - **未登入持續提醒（Persistent Alert）**：
   - 若偵測到 14 天過期掉登入（或尚未登入），巡檢間隔自動切換為每 `--unlogged-retry-interval`（預設 5 分鐘）持續巡檢、播放警報音並彈出常駐毛玻璃提示橫幅，直到使用者完成登入。
   - 使用者完成登入後，自動發出登入成功通知，並恢復 24 小時定期巡檢週期。
-- **登入過期自動提取 QR Code 推播至 LINE（v3.0 新增）**：
+- **雙通道遠端推播與額度備援（v3.1 新增）**：
+  - 整合 LINE Messaging API 與 Telegram Bot 雙通道推播。
+  - 預設以 LINE 為主要通道；發送遭遇 HTTP 429（或額度 API 查詢已達上限）時，自動將當月推播無縫切換至 Telegram (TG)。
+  - 跨月自動檢測（持久化於 `.notification_state.json`）：次月 1 號自動恢復 LINE 為優先通道。
+  - 支援文字訊息及 Telegram 原生直傳 QR Code 高清原圖（免依賴外部圖床）。
+- **登入過期自動提取 QR Code 推播（v3.0 新增）**：
   - 當偵測到登入失效時，自動在 Safari 開啟登入頁面（`https://www.pionex.com/zh-TW/sign`）。
   - 自動從頁面 `<canvas>` 提取登入 QR Code 並以 `zxing-cpp` 解碼為 App 授權深層連結（`pionex://login/...`）。
-  - 透過 LINE Messaging API 將全新登入 QR Code 圖片即時推播至使用者手機，方便在手機端直接點擊圖片進行條碼掃描授權（免輸入 Google Authenticator）。
+  - 將全新登入 QR Code 圖片即時推播至使用者手機，方便在手機端直接點擊圖片進行條碼掃描授權（免輸入 Google Authenticator）。
 - **領取時未登入防呆**：
-  - 開啟紅包連結後若頁面跳轉至 `/sign`、`/login` 或需要登入，自動中止盲目重試，並發出高優先級通知將 Safari 置前與推播登入 QR 連結至 LINE。
+  - 開啟紅包連結後若頁面跳轉至 `/sign`、`/login` 或需要登入，自動中止盲目重試，並發出高優先級通知將 Safari 置前與推播登入 QR 連結至手機。
 
 ### 3.10 自我重啟機制
 
@@ -222,6 +227,8 @@
 | `--unlogged-retry-interval N` | 300 | 未登入時重複提醒的間隔秒數（預設: 300 = 5分鐘） |
 | `--line-token TOKEN` | .env | LINE Messaging API Channel Access Token |
 | `--line-user-id UID` | .env | 接收推播通知的 LINE User ID |
+| `--tg-token TOKEN` | .env | Telegram Bot Token |
+| `--tg-chat-id CHAT_ID` | .env | 接收推播通知的 Telegram Chat ID |
 
 ---
 

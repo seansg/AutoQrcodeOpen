@@ -8,6 +8,9 @@
 PLIST="$HOME/Library/LaunchAgents/com.sean.qrcode-monitor.plist"
 SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/com.sean.qrcode-monitor.plist"
 
+# 確保日誌目錄存在
+mkdir -p "$(dirname "$SOURCE")/logs"
+
 # 每次都用專案內的 plist 覆蓋，確保腳本改動與參數都生效
 cp "$SOURCE" "$PLIST"
 
@@ -16,7 +19,8 @@ for arg in "$@"; do
     /usr/libexec/PlistBuddy -c "Add :ProgramArguments: string $arg" "$PLIST"
 done
 
-# 先停止再啟動
+# 先殺掉舊進程並卸載，再重新載入
+pkill -f "AutoLINE_scan_qrcode.command" 2>/dev/null
 launchctl unload "$PLIST" 2>/dev/null
 launchctl load "$PLIST"
 

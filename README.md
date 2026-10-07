@@ -1,4 +1,4 @@
-# LINE QR Code 自動偵測監控 + Pionex 紅包自動領取 v2.7
+# LINE QR Code 自動偵測監控 + Pionex 紅包自動領取 v3.1
 
 自動偵測 LINE 視窗中的 QR code，開啟連結後自動點擊「立即領取紅包」和「開」按鈕。
 
@@ -6,6 +6,10 @@
 
 - ✅ 自動偵測 LINE 視窗中的 QR code
 - ✅ 自動點擊 Pionex 紅包「立即領取」+「開」按鈕
+- ✅ 支援雙通道手機推播（LINE / Telegram）：
+  - 預設使用 LINE Messaging API 推播。
+  - **LINE 額度滿時自動切換至 Telegram (TG)，次月 1 號自動切回 LINE**。
+  - 登入過期時直傳高清 QR Code 卡片至手機，快速長按授權。
 - ✅ 使用 Quartz API 截圖（不觸發權限對話框）
 - ✅ 支援 RustDesk 遠端環境（CGEvent 滑鼠點擊）
 - ✅ 即使 LINE 被其他視窗遮住、或在其他桌面（Space）也能截取
@@ -60,6 +64,10 @@ python3 AutoLINE_scan_qrcode.command [選項]
   --keep-logs N          保留最近 N 個日誌檔案 (預設: 5)
   --run-duration N       執行 N 秒後自動結束 (預設: 0 = 永不結束)
   --refresh-interval N   每 N 秒短暫激活 LINE 以刷新訊息 (預設: 10, 0 = 停用)
+  --line-token TOKEN     LINE Messaging API Channel Access Token (亦可設定於 .env)
+  --line-user-id UID     接收推播訊息的 LINE User ID (亦可設定於 .env)
+  --tg-token TOKEN       Telegram Bot Token (亦可設定於 .env)
+  --tg-chat-id CHAT_ID   接收推播訊息的 Telegram Chat ID (亦可設定於 .env)
   -h, --help             顯示說明訊息
 ```
 

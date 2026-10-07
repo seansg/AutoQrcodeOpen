@@ -5,5 +5,6 @@ logs/
 *.pid
 __pycache__
 .env
+.notification_state.json
 .proc_check.txt
 TODO_NEXT.md

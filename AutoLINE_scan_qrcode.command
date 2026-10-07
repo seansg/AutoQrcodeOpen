@@ -5,6 +5,10 @@
 import os
 import sys
 import time
+import json
+import urllib.request
+import urllib.error
+import urllib.parse
 import webbrowser
 import subprocess
 import logging
@@ -109,6 +113,18 @@ parser.add_argument(
     help="接收推播訊息的 LINE User ID (亦可設定於 .env)",
 )
 parser.add_argument(
+    "--tg-token",
+    type=str,
+    default=os.environ.get("TELEGRAM_BOT_TOKEN", "") or os.environ.get("TG_BOT_TOKEN", ""),
+    help="Telegram Bot Token (亦可設定於 .env TELEGRAM_BOT_TOKEN)",
+)
+parser.add_argument(
+    "--tg-chat-id",
+    type=str,
+    default=os.environ.get("TELEGRAM_CHAT_ID", "") or os.environ.get("TG_CHAT_ID", ""),
+    help="接收推播訊息的 Telegram Chat ID (亦可設定於 .env TELEGRAM_CHAT_ID)",
+)
+parser.add_argument(
     "--scan-dia",
     action="store_true",
     help="同時掃描 Dia 瀏覽器視窗是否有 QR code (預設: 只掃 LINE)",
@@ -118,6 +134,10 @@ if args.line_token:
     os.environ["LINE_CHANNEL_ACCESS_TOKEN"] = args.line_token
 if args.line_user_id:
     os.environ["LINE_USER_ID"] = args.line_user_id
+if args.tg_token:
+    os.environ["TELEGRAM_BOT_TOKEN"] = args.tg_token
+if args.tg_chat_id:
+    os.environ["TELEGRAM_CHAT_ID"] = args.tg_chat_id
 
 # 設定 logging
 logs_dir = os.path.join(script_dir, "logs")
@@ -313,42 +333,13 @@ def _capture_window_via_screencapture(window_id):
 
 
 def _capture_window_by_id(window_id):
-    """用 Quartz API 直接截取指定視窗（即使被遮住也能截取）"""
+    """截取指定視窗（直接使用 screencapture CLI，避免 macOS 14+ CGWindowListCreateImage 阻塞）"""
     try:
-        image_ref = Quartz.CGWindowListCreateImage(
-            Quartz.CGRectNull,
-            Quartz.kCGWindowListOptionIncludingWindow,
-            window_id,
-            Quartz.kCGWindowImageBoundsIgnoreFraming,
-        )
-        if image_ref is None:
-            # macOS 14+ 的單視窗 CGWindowListCreateImage 已失效（永遠回傳 None），
-            # 改用 screencapture CLI（可截取其他桌面 / 被遮蔽的視窗）
-            img = _capture_window_via_screencapture(window_id)
-            if img is not None:
-                return img
-            # 最後手段：全螢幕裁切（只適用於 active 桌面上未被遮蔽的視窗）
-            return _capture_window_by_id_fallback(window_id)
-
-        width = Quartz.CGImageGetWidth(image_ref)
-        height = Quartz.CGImageGetHeight(image_ref)
-        if width < 10 or height < 10:
-            return None
-
-        # 直接從 CGImage raw data 轉換為 numpy array（避免 AppKit 主線程問題）
-        import numpy as np
-        bytes_per_row = Quartz.CGImageGetBytesPerRow(image_ref)
-        data_provider = Quartz.CGImageGetDataProvider(image_ref)
-        raw_data = Quartz.CGDataProviderCopyData(data_provider)
-        if raw_data is None:
-            return None
-
-        buf = np.frombuffer(raw_data, dtype=np.uint8)
-        buf = buf.reshape((height, bytes_per_row))
-        # macOS CGImage: BGRA format (kCGImageByteOrder32Little + AlphaPremultipliedFirst)
-        # 取前 width*4 bytes 每行，reshape 成 (H, W, 4)，取 BGR 三通道
-        img = buf[:, :width * 4].reshape((height, width, 4))[:, :, :3].copy()
-        return img
+        # macOS 14+ 下單視窗 CGWindowListCreateImage 經常發生超時阻塞，優先使用 screencapture CLI
+        img = _capture_window_via_screencapture(window_id)
+        if img is not None:
+            return img
+        return _capture_window_by_id_fallback(window_id)
     except Exception as e:
         logger.debug(f"視窗截取失敗 (wid={window_id}): {e}")
         return None
@@ -450,8 +441,8 @@ _window_frame_sigs = {}
 
 
 def _frame_unchanged(window_id, frame):
-    # ponytail: 稀疏取樣逐 byte 比對，若閃爍游標造成漏判再改感知 hash
-    sig = frame[::32, ::32].tobytes()
+    # 取樣 8x8 格點比對，精確偵測新訊息氣泡與 QR Code
+    sig = frame[::8, ::8].tobytes()
     if _window_frame_sigs.get(window_id) == sig:
         return True
     _window_frame_sigs[window_id] = sig
@@ -739,57 +730,284 @@ def dismiss_persistent_login_banner():
             pass
 
 
-def send_line_push_notification(text, image_url=None):
-    """透過 LINE Messaging API 發送推播訊息到手機（支援文字與 QR Code 圖片）"""
-    channel_token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
-    user_id = os.environ.get("LINE_USER_ID", "").strip()
+_notification_state_lock = threading.Lock()
+QUOTA_STATE_FILE = os.path.join(logs_dir, "push_quota_state.json")
 
-    if not channel_token or not user_id:
-        return False
 
-    def _push():
-        import json
-        import urllib.request
+def get_line_config():
+    """取得 LINE Messaging API 設定"""
+    token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
+    uid = os.environ.get("LINE_USER_ID", "").strip()
+    return token, uid
+
+
+def get_telegram_config():
+    """取得 Telegram Bot API 設定"""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip() or os.environ.get("TG_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip() or os.environ.get("TG_CHAT_ID", "").strip()
+    if not chat_id:
+        admin_ids = os.environ.get("ADMIN_TELEGRAM_USER_IDS", "").strip()
+        if admin_ids:
+            try:
+                parsed = json.loads(admin_ids)
+                if isinstance(parsed, list) and len(parsed) > 0:
+                    chat_id = str(parsed[0])
+            except Exception:
+                chat_id = admin_ids.strip("[]'\" ")
+    return token, chat_id
+
+
+def load_notification_state():
+    """讀取推播通道持久化狀態"""
+    if os.path.exists(QUOTA_STATE_FILE) and os.path.getsize(QUOTA_STATE_FILE) > 0:
         try:
-            url = "https://api.line.me/v2/bot/message/push"
-            headers = {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {channel_token}"
-            }
-            messages = [
-                {
-                    "type": "text",
-                    "text": text
-                }
-            ]
-            if image_url:
-                messages.append({
-                    "type": "image",
-                    "originalContentUrl": image_url,
-                    "previewImageUrl": image_url
-                })
-            body = {
-                "to": user_id,
-                "messages": messages
-            }
-            req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=8) as response:
-                if response.status == 200:
-                    logger.info(f"📲 [LINE 推播] 訊息發送成功: {text[:30]}...")
-                    return True
-        except Exception as e:
-            logger.debug(f"📲 [LINE 推播] 發送失敗: {e}")
+            with open(QUOTA_STATE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
+
+
+def save_notification_state(state):
+    """儲存推播通道持久化狀態"""
+    try:
+        with open(QUOTA_STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.debug(f"儲存通知狀態檔案失敗: {e}")
+
+
+def is_line_quota_exhausted():
+    """
+    檢查 LINE 本月推播額度是否已滿。
+    若已跨入次月，則自動重置額度狀態並切回 LINE。
+    """
+    with _notification_state_lock:
+        current_month = datetime.now().strftime("%Y-%m")
+        state = load_notification_state()
+        exhausted_month = state.get("exhausted_month") or state.get("line_quota_exhausted_month")
+
+        if not exhausted_month:
+            return False
+
+        if exhausted_month == current_month and state.get("line_quota_exhausted", True):
+            return True
+
+        # exhausted_month != current_month: 跨入新月份，自動切回 LINE
+        logger.info(f"🔄 [次月自動切回] 進入新月份 ({current_month})，自動重置 LINE 推播配額限制，恢復優先使用 LINE！")
+        state["line_quota_exhausted"] = False
+        state["exhausted_month"] = None
+        state["line_quota_exhausted_month"] = None
+        state["switched_back_month"] = current_month
+        state["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        save_notification_state(state)
         return False
 
-    # 背景執行緒發送，不阻塞監控迴圈
-    threading.Thread(target=_push, daemon=True).start()
-    return True
+
+def mark_line_quota_exhausted(reason="LINE 本月推播額度已達上限"):
+    """
+    將 LINE 當月標記為額度已耗盡，推播切換為 Telegram。
+    回傳是否為本月首次切換（用於發送切換提示）。
+    """
+    with _notification_state_lock:
+        current_month = datetime.now().strftime("%Y-%m")
+        state = load_notification_state()
+        prev_month = state.get("exhausted_month") or state.get("line_quota_exhausted_month")
+        is_first_switch = (prev_month != current_month or not state.get("line_quota_exhausted", False))
+
+        state["line_quota_exhausted"] = True
+        state["exhausted_month"] = current_month
+        state["line_quota_exhausted_month"] = current_month
+        state["exhausted_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        state["reason"] = str(reason)
+        save_notification_state(state)
+
+        logger.warning(f"⚠️  [推播通道切換] {reason}！推播已自動切換至 Telegram (TG)，次月 1 號將自動切回 LINE。")
+        return is_first_switch
+
+
+def check_line_quota_api(channel_token):
+    """
+    主動向 LINE 查詢本月推播額度與已使用量
+    回傳 (is_quota_full, total_usage, limit_value)
+    """
+    if not channel_token:
+        return None, None, None
+    try:
+        headers = {"Authorization": f"Bearer {channel_token}"}
+        req_quota = urllib.request.Request("https://api.line.me/v2/bot/message/quota", headers=headers)
+        with urllib.request.urlopen(req_quota, timeout=4) as resp:
+            quota_data = json.loads(resp.read().decode("utf-8"))
+
+        if quota_data.get("type") == "none":
+            return False, 0, None
+
+        limit_val = quota_data.get("value", 0)
+
+        req_cons = urllib.request.Request("https://api.line.me/v2/bot/message/quota/consumption", headers=headers)
+        with urllib.request.urlopen(req_cons, timeout=4) as resp:
+            cons_data = json.loads(resp.read().decode("utf-8"))
+        total_usage = cons_data.get("totalUsage", 0)
+
+        is_full = (limit_val > 0 and total_usage >= limit_val)
+        return is_full, total_usage, limit_val
+    except Exception as e:
+        logger.debug(f"查詢 LINE 額度 API 失敗: {e}")
+        return None, None, None
+
+
+def _send_line_push_raw(channel_token, user_id, text, image_url=None):
+    """發送 LINE 推播訊息，回傳 (success: bool, is_quota_exceeded: bool, error_msg: str)"""
+    url = "https://api.line.me/v2/bot/message/push"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {channel_token}"
+    }
+    messages = [{"type": "text", "text": text}]
+    if image_url:
+        messages.append({
+            "type": "image",
+            "originalContentUrl": image_url,
+            "previewImageUrl": image_url
+        })
+    body = {"to": user_id, "messages": messages}
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+
+    try:
+        with urllib.request.urlopen(req, timeout=8) as response:
+            if response.status == 200:
+                return True, False, ""
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+
+        is_quota = False
+        if e.code == 429:
+            is_quota = True
+        elif any(keyword in err_body.lower() for keyword in ["monthly limit", "quota", "reached your monthly"]):
+            is_quota = True
+
+        return False, is_quota, f"HTTP {e.code}: {err_body or e.reason}"
+    except Exception as e:
+        return False, False, str(e)
+
+    return False, False, "Unknown response"
+
+
+def _send_telegram_text(bot_token, chat_id, text):
+    """透過 Telegram Bot API 發送文字訊息"""
+    try:
+        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+        payload = {
+            "chat_id": chat_id,
+            "text": text
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status == 200
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+        logger.debug(f"📲 [Telegram 推播] 文字發送失敗: HTTP {e.code} {err_body}")
+    except Exception as e:
+        logger.debug(f"📲 [Telegram 推播] 文字發送失敗: {e}")
+    return False
+
+
+def _send_telegram_photo(bot_token, chat_id, caption="", raw_png_bytes=None, image_url=None):
+    """透過 Telegram Bot API 發送圖片（優先直傳原始二進制圖檔，備用支援外部圖片網址）"""
+    caption_text = (caption or "")[:1024]
+
+    # 1. 優先以 multipart/form-data 直傳 raw_png_bytes（免上傳第三方圖床）
+    if raw_png_bytes:
+        try:
+            boundary = f"----TelegramBoundary{int(time.time() * 1000)}"
+            body = bytearray()
+            # chat_id
+            body.extend(f"--{boundary}\r\n".encode("utf-8"))
+            body.extend(f'Content-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n'.encode("utf-8"))
+            # caption
+            if caption_text:
+                body.extend(f"--{boundary}\r\n".encode("utf-8"))
+                body.extend(f'Content-Disposition: form-data; name="caption"\r\n\r\n{caption_text}\r\n'.encode("utf-8"))
+            # photo file
+            body.extend(f"--{boundary}\r\n".encode("utf-8"))
+            body.extend(b'Content-Disposition: form-data; name="photo"; filename="qrcode.png"\r\n')
+            body.extend(b'Content-Type: image/png\r\n\r\n')
+            body.extend(raw_png_bytes)
+            body.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{bot_token}/sendPhoto",
+                data=bytes(body),
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if resp.status == 200:
+                    if len(caption or "") > 1024:
+                        _send_telegram_text(bot_token, chat_id, caption[1024:])
+                    return True
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", errors="ignore")
+            except Exception:
+                pass
+            logger.debug(f"📲 [Telegram 推播] 圖片直傳失敗: HTTP {e.code} {err_body}")
+        except Exception as e:
+            logger.debug(f"📲 [Telegram 推播] 圖片直傳失敗: {e}")
+
+    # 2. 次選以 JSON 傳送公開圖片網址 image_url
+    if image_url:
+        try:
+            payload = {
+                "chat_id": chat_id,
+                "photo": image_url
+            }
+            if caption_text:
+                payload["caption"] = caption_text
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{bot_token}/sendPhoto",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if resp.status == 200:
+                    if len(caption or "") > 1024:
+                        _send_telegram_text(bot_token, chat_id, caption[1024:])
+                    return True
+        except urllib.error.HTTPError as e:
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", errors="ignore")
+            except Exception:
+                pass
+            logger.debug(f"📲 [Telegram 推播] 圖片網址發送失敗: HTTP {e.code} {err_body}")
+        except Exception as e:
+            logger.debug(f"📲 [Telegram 推播] 圖片網址發送失敗: {e}")
+
+    # 3. 圖片傳送失敗時，降級發送純文字訊息
+    if caption:
+        return _send_telegram_text(bot_token, chat_id, caption)
+
+    return False
 
 
 def make_https_redirect_url(target_url):
-    """將自訂 scheme (如 pionex://) 轉換為 LINE 可直接點擊跳轉的 HTTPS 短網址"""
-    import urllib.parse
-    import urllib.request
+    """將自訂 scheme (如 pionex://) 轉換為 LINE / TG 可直接點擊跳轉的 HTTPS 短網址"""
     try:
         encoded = urllib.parse.quote(target_url)
         tiny_api = f"https://tinyurl.com/api-create.php?url={encoded}"
@@ -801,13 +1019,11 @@ def make_https_redirect_url(target_url):
 
 
 def upload_png_to_public_host(png_bytes):
-    """將網頁截取的原始 QR Code PNG 上傳至 catbox/litterbox 公開圖床，供 LINE 訊息直接顯示網頁原圖"""
+    """將網頁截取的原始 QR Code PNG 上傳至公開圖床，供 LINE 訊息顯示網頁原圖"""
     if not png_bytes:
         return None
-    import json
-    import urllib.request
 
-    # 1. 優先試用 litterbox.catbox.moe (傳回直連可存取的 .png 網址，LINE 最相容)
+    # 1. 優先試用 litterbox.catbox.moe
     try:
         boundary = "----WebKitFormBoundary7MA4YWxkTrZu0gW"
         body = (
@@ -859,85 +1075,174 @@ def upload_png_to_public_host(png_bytes):
     return None
 
 
-def send_line_login_card(target_url="https://www.pionex.com/zh-TW/sign", raw_png_bytes=None):
-    """發送網頁原封不動擷取的登入 QR Code 截圖與開啟 App / 網頁連結至 LINE"""
-    channel_token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN", "").strip()
-    user_id = os.environ.get("LINE_USER_ID", "").strip()
+def send_push_notification(text, image_url=None, raw_png_bytes=None):
+    """
+    推播訊息發送器（支援 LINE 與 Telegram 雙通道）
+    - 預設優先使用 LINE
+    - 當 LINE 本月額度耗盡 (HTTP 429) 時，自動切換至 Telegram (TG)
+    - 次月 1 號自動切回 LINE
+    - 若僅設定 Telegram 亦可直接發送至 Telegram
+    """
+    channel_token, user_id = get_line_config()
+    tg_token, tg_chat_id = get_telegram_config()
 
-    if not channel_token or not user_id:
+    has_line = bool(channel_token and user_id)
+    has_tg = bool(tg_token and tg_chat_id)
+
+    if not has_line and not has_tg:
         return False
 
     def _push():
-        import json
-        import urllib.parse
-        import urllib.request
-        try:
-            # 將網頁原封不動截取的 PNG 圖片上傳至圖床
+        line_exhausted = is_line_quota_exhausted()
+
+        # 1. 優先使用 LINE（若 LINE 額度未滿且已設定 LINE）
+        if has_line and not line_exhausted:
+            success, is_quota, err = _send_line_push_raw(channel_token, user_id, text, image_url)
+            if success:
+                logger.info(f"📲 [LINE 推播] 訊息發送成功: {text[:30]}...")
+                return True
+
+            if is_quota:
+                is_first = mark_line_quota_exhausted(f"LINE 推播失敗 ({err})")
+                if has_tg:
+                    logger.info("📲 [通道切換] LINE 額度已滿，正在自動改由 Telegram (TG) 發送...")
+                    tg_msg = text
+                    if is_first:
+                        tg_msg = f"⚠️ 【系統通知】LINE 本月推播額度已達上限，已自動切換由 Telegram 接管推播（次月 1 號自動切回 LINE）。\n\n{text}"
+                    tg_ok = _send_telegram_photo(tg_token, tg_chat_id, tg_msg, raw_png_bytes, image_url) if (raw_png_bytes or image_url) else _send_telegram_text(tg_token, tg_chat_id, tg_msg)
+                    if tg_ok:
+                        logger.info(f"📲 [Telegram 推播] 訊息已成功轉由 Telegram 發送: {text[:30]}...")
+                        return True
+                    else:
+                        logger.warning("📲 [Telegram 推播] 發送失敗")
+                else:
+                    logger.warning("⚠️ LINE 額度已滿且未設定 Telegram，無法推播。可在 .env 設定 TELEGRAM_BOT_TOKEN 與 TELEGRAM_CHAT_ID。")
+                return False
+            else:
+                logger.debug(f"📲 [LINE 推播] 發送失敗: {err}")
+                return False
+
+        # 2. LINE 額度已滿或僅設定 Telegram，改由 Telegram 發送
+        if has_tg:
+            if line_exhausted:
+                logger.info(f"📲 [Telegram 推播 (LINE 額度滿)] 正在發送訊息: {text[:30]}...")
+            tg_ok = _send_telegram_photo(tg_token, tg_chat_id, text, raw_png_bytes, image_url) if (raw_png_bytes or image_url) else _send_telegram_text(tg_token, tg_chat_id, text)
+            if tg_ok:
+                logger.info(f"📲 [Telegram 推播] 訊息發送成功: {text[:30]}...")
+                return True
+            else:
+                logger.warning("📲 [Telegram 推播] 發送失敗")
+                return False
+        else:
+            logger.warning("⚠️ LINE 本月額度已用盡，且未設定 Telegram，訊息無法發送。")
+            return False
+
+    threading.Thread(target=_push, daemon=True).start()
+    return True
+
+
+def send_login_card(target_url="https://www.pionex.com/zh-TW/sign", raw_png_bytes=None):
+    """發送網頁原封不動擷取的登入 QR Code 截圖與開啟 App / 網頁連結（支援 LINE 與 Telegram 自動切換）"""
+    channel_token, user_id = get_line_config()
+    tg_token, tg_chat_id = get_telegram_config()
+
+    has_line = bool(channel_token and user_id)
+    has_tg = bool(tg_token and tg_chat_id)
+
+    if not has_line and not has_tg:
+        return False
+
+    def _push():
+        line_exhausted = is_line_quota_exhausted()
+        redirect_link = make_https_redirect_url(target_url) if target_url.startswith("pionex://") else None
+
+        if redirect_link:
+            text_msg = (
+                "⚠️ 【Pionex 派網】Safari 登入狀態已過期（滿 14 天限制）！\n\n"
+                "📱 手機點擊直接開啟 Pionex App 授權：\n"
+                f"🔗 {redirect_link}\n"
+                f"📱 或原生 App Scheme 連結：\n"
+                f"🔗 {target_url}\n\n"
+                "📷 網頁原始擷取 QR Code 圖片（請用派網 App 掃描）：\n"
+                "1. 點擊下方來自派網登入頁面的原始 QR Code 圖片\n"
+                "2. 使用派網 App 掃描功能（或在通訊軟體中長按圖片掃描）\n"
+                "3. 在派網 App 按下「確認網頁登入」即可！"
+            )
+        else:
+            text_msg = (
+                "⚠️ 【Pionex 派網】Safari 登入狀態已過期（滿 14 天限制）！\n\n"
+                "📱 網頁登入頁面：\n"
+                "🔗 https://www.pionex.com/zh-TW/sign\n\n"
+                "📷 網頁原始擷取 QR Code 圖片（請用派網 App 掃描）：\n"
+                "1. 點擊下方來自派網登入頁面的原始 QR Code 圖片\n"
+                "2. 使用派網 App 掃描功能（或在通訊軟體中長按圖片掃描）\n"
+                "3. 在派網 App 按下「確認網頁登入」即可！"
+            )
+
+        def _send_tg(is_first_switch=False):
+            if not has_tg:
+                return False
+            final_msg = text_msg
+            if is_first_switch:
+                final_msg = f"⚠️ 【系統通知】LINE 本月推播額度已達上限，已自動切換由 Telegram 接管推播（次月 1 號自動切回 LINE）。\n\n{text_msg}"
+            if raw_png_bytes:
+                return _send_telegram_photo(tg_token, tg_chat_id, caption=final_msg, raw_png_bytes=raw_png_bytes)
+            return _send_telegram_text(tg_token, tg_chat_id, final_msg)
+
+        # 1. 優先使用 LINE
+        if has_line and not line_exhausted:
             img_url = upload_png_to_public_host(raw_png_bytes)
             if not img_url and target_url.startswith("pionex://"):
                 encoded_qr = urllib.parse.quote(target_url)
                 img_url = f"https://api.qrserver.com/v1/create-qr-code/?size=600x600&data={encoded_qr}"
 
-            redirect_link = make_https_redirect_url(target_url) if target_url.startswith("pionex://") else None
+            success, is_quota, err = _send_line_push_raw(channel_token, user_id, text_msg, img_url)
+            if success:
+                logger.info("📲 [LINE 推播] 網頁原圖截取 QR Code 登入卡片推播成功！")
+                return True
 
-            url = "https://api.line.me/v2/bot/message/push"
-            headers = {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {channel_token}"
-            }
-
-            if redirect_link:
-                text_msg = (
-                    "⚠️ 【Pionex 派網】Safari 登入狀態已過期（滿 14 天限制）！\n\n"
-                    "📱 手機點擊直接開啟 Pionex App 授權：\n"
-                    f"🔗 {redirect_link}\n"
-                    f"📱 或原生 App Scheme 連結：\n"
-                    f"🔗 {target_url}\n\n"
-                    "📷 網頁原始擷取 QR Code 圖片（請用派網 App 掃描）：\n"
-                    "1. 點擊下方來自派網登入頁面的原始 QR Code 圖片\n"
-                    "2. 使用派網 App 掃描功能（或在 LINE 中長按圖片掃描）\n"
-                    "3. 在派網 App 按下「確認網頁登入」即可！"
-                )
+            if is_quota:
+                is_first = mark_line_quota_exhausted(f"LINE 登入卡片推播失敗 ({err})")
+                if has_tg:
+                    logger.info("📲 [通道切換] LINE 額度已滿，登入卡片改由 Telegram (TG) 發送...")
+                    if _send_tg(is_first_switch=is_first):
+                        logger.info("📲 [Telegram 推播] 網頁原圖截取 QR Code 登入卡片推播成功！")
+                        return True
+                    else:
+                        logger.warning("📲 [Telegram 推播] 登入卡片發送失敗")
+                else:
+                    logger.warning("⚠️ LINE 額度已滿且未設定 Telegram，無法推播登入卡片。")
+                return False
             else:
-                text_msg = (
-                    "⚠️ 【Pionex 派網】Safari 登入狀態已過期（滿 14 天限制）！\n\n"
-                    "📱 網頁登入頁面：\n"
-                    "🔗 https://www.pionex.com/zh-TW/sign\n\n"
-                    "📷 網頁原始擷取 QR Code 圖片（請用派網 App 掃描）：\n"
-                    "1. 點擊下方來自派網登入頁面的原始 QR Code 圖片\n"
-                    "2. 使用派網 App 掃描功能（或在 LINE 中長按圖片掃描）\n"
-                    "3. 在派網 App 按下「確認網頁登入」即可！"
-                )
+                logger.debug(f"📲 [LINE 推播] 登入卡片發送失敗: {err}")
+                return False
 
-            messages = [
-                {
-                    "type": "text",
-                    "text": text_msg
-                }
-            ]
-
-            if img_url:
-                messages.append({
-                    "type": "image",
-                    "originalContentUrl": img_url,
-                    "previewImageUrl": img_url
-                })
-
-            body = {
-                "to": user_id,
-                "messages": messages
-            }
-            req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=8) as response:
-                if response.status == 200:
-                    logger.info("📲 [LINE 推播] 網頁原圖截取 QR Code 登入卡片推播成功！")
-                    return True
-        except Exception as e:
-            logger.debug(f"📲 [LINE 推播] 發送失敗: {e}")
-        return False
+        # 2. LINE 額度已滿或僅設定 TG
+        if has_tg:
+            if line_exhausted:
+                logger.info("📲 [Telegram 推播 (LINE 額度滿)] 正在發送登入卡片至 Telegram...")
+            if _send_tg():
+                logger.info("📲 [Telegram 推播] 網頁原圖截取 QR Code 登入卡片推播成功！")
+                return True
+            else:
+                logger.warning("📲 [Telegram 推播] 登入卡片發送失敗")
+                return False
+        else:
+            logger.warning("⚠️ LINE 額度已滿且未設定 Telegram，無法推播登入卡片。")
+            return False
 
     threading.Thread(target=_push, daemon=True).start()
     return True
+
+
+def send_line_push_notification(text, image_url=None):
+    """向下相容函式，轉呼叫 send_push_notification"""
+    return send_push_notification(text, image_url=image_url)
+
+
+def send_line_login_card(target_url="https://www.pionex.com/zh-TW/sign", raw_png_bytes=None):
+    """向下相容函式，轉呼叫 send_login_card"""
+    return send_login_card(target_url=target_url, raw_png_bytes=raw_png_bytes)
 
 
 def send_pionex_heartbeat():
@@ -1154,10 +1459,10 @@ def check_pionex_login_status(notify_on_success=True, bring_to_front_if_expired=
         res = subprocess.run(['osascript', '-e', script], capture_output=True, text=True, timeout=15)
         out = res.stdout.strip()
         if not out or 'syntax error' in res.stderr:
-            logger.debug(f"登入巡檢 AppleScript 失敗: {res.stderr}")
+            logger.warning(f"⚠️ 登入巡檢 AppleScript 執行失敗: {res.stderr.strip() if res.stderr else '無輸出'}")
             return None
         if out == 'SAFARI_NOT_RUNNING':
-            logger.debug("Safari 尚未啟動，跳過本次登入巡檢")
+            logger.info("ℹ️ Safari 尚未啟動，跳過本次登入巡檢（等待 Safari 開啟後重試）")
             return None
 
         data = json.loads(out)
@@ -1165,26 +1470,31 @@ def check_pionex_login_status(notify_on_success=True, bring_to_front_if_expired=
         
         if is_logged_in:
             dismiss_persistent_login_banner()
-            logger.info("✅ [每日巡檢] Pionex 登入狀態正常（已登入）")
+            logger.info("✅ [登入巡檢] Pionex 登入狀態正常（已完成登入）")
             # 立即發送一次心跳以更新 Token 活性
             send_pionex_heartbeat()
+            # 在本機發出 macOS 系統通知，提供即時確認反饋
+            subprocess.run([
+                'osascript', '-e',
+                'display notification "✅ Pionex 登入狀態正常（已完成登入）" with title "Pionex 登入巡檢"'
+            ], capture_output=True)
             if notify_on_success:
-                subprocess.run([
-                    'osascript', '-e',
-                    'display notification "✅ Pionex 登入狀態正常（已登入）" with title "Pionex 登入巡檢"'
-                ], capture_output=True)
                 send_line_push_notification("✅ 【Pionex 派網】登入狀態正常（已完成登入），紅包自動領取已就緒！")
             return True
         else:
-            logger.warning("⚠️  [每日巡檢] Pionex 登入已過期（已滿 14 天限制）或尚未登入！")
+            logger.warning("⚠️  [登入巡檢] Pionex 登入已過期（已滿 14 天限制）或尚未登入！")
             try:
                 subprocess.run(['afplay', '/System/Library/Sounds/Ping.aiff'], timeout=3)
             except Exception:
                 pass
+            subprocess.run([
+                'osascript', '-e',
+                'display notification "⚠️ Pionex 登入已過期或尚未登入！請在 Safari 完成登入" with title "Pionex 登入巡檢" sound name "Ping"'
+            ], capture_output=True)
             # 彈出常駐於右上角的提示橫幅（不自動消失）
             show_persistent_login_banner()
             
-            # 在 Safari 開啟登入頁面並提取 QR Code，發送一鍵登入按鈕卡片至 LINE
+            # 在 Safari 開啟登入頁面並提取 QR Code，發送一鍵登入按鈕卡片至 LINE / Telegram
             login_qr_url, raw_png_bytes = get_pionex_sign_qrcode_data()
             if login_qr_url:
                 send_line_login_card(login_qr_url, raw_png_bytes)
@@ -1203,7 +1513,7 @@ def check_pionex_login_status(notify_on_success=True, bring_to_front_if_expired=
                     pass
             return False
     except Exception as e:
-        logger.debug(f"登入巡檢例外: {e}")
+        logger.warning(f"⚠️ 登入巡檢例外: {e}")
         return None
 
 
@@ -1418,40 +1728,98 @@ def click_via_javascript(browser_name, button_type, target_url=""):
     target_url: 紅包 URL，用來定位正確分頁（多個 Safari 視窗/分頁時避免點錯）
     注意：Safari 需在「開發者」選單啟用「允許來自 Apple 事件的 JavaScript」"""
     if button_type == "claim":
-        js_code = ("(function() {"
-            "var tokenStr = localStorage.getItem('key_account_token');"
-            "var hasValidToken = false;"
-            "if (tokenStr) {"
-            "  try {"
-            "    var parsed = JSON.parse(tokenStr);"
-            "    if (parsed && ((parsed.access && parsed.access.token) || (parsed.refresh && parsed.refresh.token))) {"
-            "      hasValidToken = true;"
-            "    }"
-            "  } catch(e) {}"
-            "}"
-            "var url = window.location.href;"
-            "var isAuthPage = url.indexOf('/sign') !== -1 || url.indexOf('/login') !== -1 || url.indexOf('/register') !== -1;"
-            "if (isAuthPage && !hasValidToken) {"
-            "  return 'login_required';"
-            "}"
-            "var btns = document.querySelectorAll('button, div[class*=\"btn\"], div[class*=\"button\"], a');"
-            "for (var i = 0; i < btns.length; i++) {"
-            "  var text = btns[i].innerText || btns[i].textContent || '';"
-            "  if (text.includes('立即') && (text.includes('領取') || text.includes('紅包'))) {"
-            "    btns[i].click(); return 'clicked: ' + text;"
-            "  }"
-            "}"
-            "return 'not found';})()")
-    else:
-        js_code = ("(function() {"
-            "var btns = document.querySelectorAll('button, div[class*=\"btn\"], div[class*=\"button\"], div[class*=\"open\"], span');"
-            "for (var i = 0; i < btns.length; i++) {"
-            "var text = (btns[i].innerText || btns[i].textContent || '').trim();"
-            "if (text === '開' || text === '點擊打開紅包' || text.includes('打開紅包')) {"
-            "btns[i].click(); return 'clicked: ' + text; }}"
-            "return 'not found';})()")
+        js_code = """
+        (() => {
+            let tokenStr = localStorage.getItem('key_account_token');
+            let hasValidToken = false;
+            if (tokenStr) {
+                try {
+                    let parsed = JSON.parse(tokenStr);
+                    if (parsed && ((parsed.access && parsed.access.token) || (parsed.refresh && parsed.refresh.token))) {
+                        hasValidToken = true;
+                    }
+                } catch(e) {}
+            }
+            let url = window.location.href;
+            let isAuthPage = url.includes('/sign') || url.includes('/login') || url.includes('/register');
+            if (isAuthPage && !hasValidToken) {
+                return 'login_required';
+            }
 
-    js_escaped = js_code.replace('"', '\\"')
+            let allEls = Array.from(document.querySelectorAll('*'));
+            let isFinished = allEls.some(e => {
+                let t = (e.innerText || '').trim();
+                return t.includes('紅包已經領完') || t.includes('下次請早') || t.includes('已被搶光') || t.includes('紅包已搶光');
+            });
+            if (isFinished) return 'already_finished';
+
+            let hasOpenBtn = allEls.some(e => (e.innerText || '').trim() === '開' && e.children.length === 0);
+            if (hasOpenBtn) return 'already_popup';
+
+            let btns = Array.from(document.querySelectorAll('button, div[class*="btn"], div[class*="button"], a, span, p'));
+            let claimBtn = btns.find(b => {
+                let t = (b.innerText || b.textContent || '').trim();
+                return (t.includes('立即') && (t.includes('領取') || t.includes('紅包'))) || t === '立即領取' || t === '領取紅包';
+            });
+            if (claimBtn) {
+                claimBtn.click();
+                claimBtn.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true}));
+                claimBtn.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true}));
+                claimBtn.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+                return 'clicked';
+            }
+            return 'not_found';
+        })()
+        """
+    else:  # button_type == "open"
+        js_code = """
+        (() => {
+            let allEls = Array.from(document.querySelectorAll('*'));
+
+            let isFinished = allEls.some(e => {
+                let t = (e.innerText || '').trim();
+                return t.includes('紅包已經領完') || t.includes('下次請早') || t.includes('已被搶光') || t.includes('紅包已搶光');
+            });
+            if (isFinished) return 'already_finished';
+
+            let modalEls = Array.from(document.querySelectorAll('[class*="modal"], [class*="dialog"], [class*="popup"], [role="dialog"] *'));
+            if (modalEls.length === 0) modalEls = allEls;
+            let hasWon = modalEls.some(e => {
+                let t = (e.innerText || '').trim();
+                return t.includes('恭喜獲得') || t.includes('領取成功');
+            });
+            if (hasWon) return 'has_won';
+
+            let kaiBtn = allEls.find(e => (e.innerText || '').trim() === '開' && e.children.length === 0);
+            if (!kaiBtn) {
+                kaiBtn = document.querySelector('[class*="img_open_bg"], [class*="open_bg"], [class*="open-bg"]');
+            }
+            if (!kaiBtn) {
+                kaiBtn = allEls.find(e => (e.innerText || '').trim() === '開' && e.className && (typeof e.className === 'string') && e.className.includes('cursor-pointer'));
+            }
+            if (!kaiBtn) {
+                let label = allEls.find(e => (e.innerText || '').trim().includes('打開紅包'));
+                if (label && label.parentElement) {
+                    kaiBtn = label.parentElement.querySelector('div, button') || label.parentElement;
+                }
+            }
+            if (!kaiBtn) {
+                kaiBtn = document.querySelector('.animate-pulse, [class*="animate-pulse"][class*="cursor-pointer"]');
+            }
+
+            if (kaiBtn) {
+                kaiBtn.click();
+                kaiBtn.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true}));
+                kaiBtn.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true}));
+                kaiBtn.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+                if (kaiBtn.parentElement) kaiBtn.parentElement.click();
+                return 'clicked_open';
+            }
+            return 'not_found';
+        })()
+        """
+
+    js_escaped = js_code.replace('\\', '\\\\').replace('"', '\\"').replace('\n', ' ')
 
     # 從 URL 抓 redPacketToken，用來在多分頁中定位正確的紅包分頁
     import re as _re
@@ -1460,8 +1828,6 @@ def click_via_javascript(browser_name, button_type, target_url=""):
 
     if "safari" in browser_name.lower():
         if token:
-            # 先找網址含 token 的分頁；重導後 token 可能掉了，再退而找 red-packet 頁。
-            # 都找不到才回傳 tab not found（會 fallback 到模板/CGEvent 點擊）。
             def _find_tab(match):
                 return (
                     '  repeat with w in windows\n'
@@ -1494,17 +1860,18 @@ def click_via_javascript(browser_name, button_type, target_url=""):
         )
         output = result.stdout.strip()
         stderr = result.stderr.strip()
-        # 若瀏覽器未啟用「從 AppleScript 執行 JS」，記錄警告後 fallback 到 CGEvent
         combined = output + stderr
         if ("enable-applescript-javascript" in combined
                 or "Allow JavaScript from Apple Events" in combined):
             logger.warning(f"⚠️  {browser_name} 未啟用 AppleScript JS，將 fallback 到 CGEvent 點擊")
             return False
-        logger.info(f"   🔧 JavaScript 點擊結果: {output}")
+        logger.info(f"   🔧 JavaScript 點擊結果 ({button_type}): {output}")
         if "login_required" in output.lower():
             return "login_required"
+        if output in ["already_finished", "already_popup", "has_won", "clicked", "clicked_open"]:
+            return output
         if "clicked" in output.lower():
-            return True
+            return "clicked"
     except Exception as e:
         logger.debug(f"   JavaScript 點擊失敗: {e}")
 
@@ -1593,44 +1960,15 @@ def auto_click_pionex_buttons(target_url=""):
 
 
 def _do_auto_click(target_url=""):
-    """實際執行自動點擊邏輯"""
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    template_claim = os.path.join(script_dir, "templates", "btn_claim.png")
-    template_open = os.path.join(script_dir, "templates", "btn_open.png")
+    """實際執行極速自動點擊邏輯（JavaScript 優先毫秒級輪詢，超時才備援模板）"""
+    logger.info("⏳ 開始執行極速自動領取流程...")
+    time.sleep(0.4)  # 縮短頁面加載初期待命至 0.4s
 
-    if not os.path.exists(template_claim) or not os.path.exists(template_open):
-        logger.warning("⚠️  找不到按鈕模板圖片 (templates/)，跳過自動點擊")
-        return
-
-    scale = get_display_scale_factor()
-    logger.info(f"📺 顯示縮放: {scale}x")
-    logger.info(f"⏳ 等待紅包頁面載入 ({AUTOCLICK_PAGE_LOAD_WAIT}秒)...")
-    time.sleep(AUTOCLICK_PAGE_LOAD_WAIT)
-
-    # 動態計算模板比對的縮放範圍
-    # 模板是在 3840 寬（2x Retina of 1920）的物理像素下截取的
-    TEMPLATE_SOURCE_WIDTH = 3840.0
-
-    # 第一步：點擊「立即領取紅包」
+    # 第一階段：點擊「立即領取紅包」或直接檢測是否已有「開」按鈕
     claimed = False
-    match_scales = None  # 會在取得第一張截圖後計算
-    for attempt in range(AUTOCLICK_MAX_RETRIES):
-        win_img, bounds, browser_name = get_browser_window_screenshot(target_url)
-        if win_img is None:
-            logger.debug(f"   第 {attempt + 1} 次：找不到瀏覽器視窗")
-            time.sleep(AUTOCLICK_RETRY_INTERVAL)
-            continue
-
-        # 根據實際視窗寬度動態計算 scale 範圍
-        if match_scales is None:
-            win_w = win_img.shape[1]  # 截圖的物理像素寬
-            base_scale = win_w / TEMPLATE_SOURCE_WIDTH
-            match_scales = [round(base_scale * m, 2) for m in [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3]]
-            logger.info(f"   📐 視窗寬={win_w}px, 基準縮放={base_scale:.2f}, 比對範圍={match_scales[0]}~{match_scales[-1]}")
-
-        # 每次重試都先嘗試 JS 點擊——頁面載入完成後 DOM 就緒即成功，
-        # 不受載入中黑畫面影響，也不會誤點
-        js_claim_res = click_via_javascript(browser_name, "claim", target_url)
+    already_opened = False
+    for attempt in range(12):  # 每 0.25 秒輪詢一次
+        js_claim_res = click_via_javascript("Safari", "claim", target_url)
         if js_claim_res == "login_required":
             logger.error("❌ 偵測到 Pionex 尚未登入或 14 天 Session 已過期（已跳轉至登入頁面）！")
             try:
@@ -1655,69 +1993,79 @@ def _do_auto_click(target_url=""):
             except Exception:
                 pass
             return
-        elif js_claim_res is True:
+        elif js_claim_res == "already_finished":
+            logger.info("ℹ️ 偵測到紅包已搶光（紅包已經領完，下次請早）")
+            send_line_push_notification(f"ℹ️ 【Pionex 派網】紅包已搶光（紅包已經領完，下次請早）。\n時間: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+            return
+        elif js_claim_res in [True, "clicked", "already_popup"]:
             logger.info(f"✅ JavaScript 點擊「立即領取紅包」成功（第 {attempt + 1} 次）")
             claimed = True
             break
-
-        # JS 找不到按鈕時才用模板比對。排除瀏覽器頂部工具列區域，
-        # 避免比對到工具列上的深色元件（曾發生 0.887 信心度的誤判）
-        toolbar_cut = int(110 * scale)  # Safari 工具列 + 書籤列約 110 邏輯點
-        content_img = win_img[toolbar_cut:]
-        match = find_template_multiscale(content_img, template_claim, scales=match_scales)
-        if match:
-            match = (match[0], match[1] + toolbar_cut, match[2])  # 座標補回裁掉的高度
-            save_debug_screenshot(win_img, "claim_found", template_claim, match)
-            logger.info(f"✅ 在 {browser_name} 模板比對到「立即領取紅包」按鈕（第 {attempt + 1} 次）")
-            click_in_browser_window(match[0], match[1], bounds, scale, browser_name, target_url)
+        elif js_claim_res == "clicked_open":
+            logger.info("🎉 頁面已直接開啟彈窗並成功點擊「開」！")
             claimed = True
+            already_opened = True
             break
+        time.sleep(0.25)
 
-        if attempt == 0:
-            save_debug_screenshot(win_img, "claim_notfound")
-        logger.info(f"   第 {attempt + 1} 次未找到「立即領取紅包」（頁面可能仍在載入）")
-        time.sleep(AUTOCLICK_RETRY_INTERVAL)
+    if not claimed:
+        # JS 找不到按鈕時，最後嘗試模板比對備援
+        logger.info("⚠️  JavaScript 未找到領取按鈕，嘗試模板比對備援...")
+        try:
+            script_dir = os.path.dirname(os.path.abspath(__file__))
+            template_claim = os.path.join(script_dir, "templates", "btn_claim.png")
+            scale = get_display_scale_factor()
+            win_img, bounds, browser_name = get_browser_window_screenshot(target_url)
+            if win_img is not None and os.path.exists(template_claim):
+                toolbar_cut = int(110 * scale)
+                content_img = win_img[toolbar_cut:]
+                match = find_template_multiscale(content_img, template_claim)
+                if match:
+                    match = (match[0], match[1] + toolbar_cut, match[2])
+                    click_in_browser_window(match[0], match[1], bounds, scale, browser_name, target_url)
+                    logger.info("✅ 模板備援點擊「立即領取紅包」成功")
+                    claimed = True
+        except Exception as e:
+            logger.debug(f"模板備援例外: {e}")
 
     if not claimed:
         logger.warning("⚠️  未找到「立即領取紅包」按鈕，停止自動領取")
         return
 
-    # 第二步：等待彈窗出現後點擊「開」
-    # 「開」按鈕永遠在頁面彈窗正中央（視窗內容區域的中心偏下）
-    logger.info(f"⏳ 等待「開」按鈕出現 ({AUTOCLICK_AFTER_CLAIM_WAIT}秒)...")
-    time.sleep(AUTOCLICK_AFTER_CLAIM_WAIT)
+    # 第二階段：點擊「開」按鈕
+    opened = already_opened
+    if not opened:
+        time.sleep(0.2)
+        for attempt in range(15):  # 每 0.2 秒輪詢一次
+            res = click_via_javascript("Safari", "open", target_url)
+            if res in [True, "clicked", "clicked_open"]:
+                logger.info(f"✅ JavaScript 點擊「開」成功（第 {attempt + 1} 次）")
+                opened = True
+                break
+            elif res == "has_won":
+                logger.info("🎉 偵測到紅包已成功入帳（恭喜獲得）！")
+                opened = True
+                break
+            elif res == "already_finished":
+                logger.info("ℹ️ 偵測到紅包已搶光（紅包已經領完，下次請早）")
+                send_line_push_notification(f"ℹ️ 【Pionex 派網】紅包已搶光（紅包已經領完，下次請早）。\n時間: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+                return
+            time.sleep(0.2)
 
-    for attempt in range(AUTOCLICK_MAX_RETRIES):
-        win_img, bounds, browser_name = get_browser_window_screenshot(target_url)
-        if win_img is None:
-            time.sleep(AUTOCLICK_RETRY_INTERVAL)
-            continue
-
-        # JS 點擊優先——彈窗 DOM 出現後即成功，找不到就重試等彈窗
-        if click_via_javascript(browser_name, "open", target_url):
-            save_debug_screenshot(win_img, "open_found")
-            logger.info(f"✅ JavaScript 點擊「開」成功（第 {attempt + 1} 次）")
-            logger.info("🎉 紅包已自動領取完成！")
-            send_line_push_notification(f"🎉 【Pionex 派網】已自動領取紅包！\n時間: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    # 點擊「開」後的最後二次驗證：檢查是否其實已被搶光
+    if opened:
+        time.sleep(0.3)
+        check_fin = click_via_javascript("Safari", "open", target_url)
+        if check_fin == "already_finished":
+            logger.info("ℹ️ 點擊後確認紅包已搶光（紅包已經領完，下次請早）")
+            send_line_push_notification(f"ℹ️ 【Pionex 派網】紅包已搶光（紅包已經領完，下次請早）。\n時間: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
             return
 
-        logger.info(f"   第 {attempt + 1} 次未找到「開」按鈕（等待彈窗出現）")
-        time.sleep(AUTOCLICK_RETRY_INTERVAL)
-
-    # JS 重試全部失敗，最後手段：點擊彈窗中心（「開」按鈕在視窗內容正中央偏下）
-    win_img, bounds, browser_name = get_browser_window_screenshot(target_url)
-    if win_img is not None:
-        h, w = win_img.shape[:2]
-        center_x = int(w * 0.5)
-        center_y = int(h * 0.59)
-        save_debug_screenshot(win_img, "open_fallback")
-        logger.info(f"⚠️  JS 未找到「開」，改點視窗中心 ({center_x},{center_y})")
-        click_in_browser_window(center_x, center_y, bounds, scale, browser_name, target_url)
-        logger.info("🎉 紅包已自動領取完成（CGEvent 中心點擊）")
-        send_line_push_notification(f"🎉 【Pionex 派網】已自動領取紅包（中心點擊）！\n時間: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        logger.info("🎉 紅包已自動領取完成！")
+        send_line_push_notification(f"🎉 【Pionex 派網】已自動領取紅包！\n時間: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         return
 
-    logger.warning("⚠️  未找到瀏覽器視窗來點擊「開」按鈕")
+    logger.warning("⚠️  未能完成領取「開」按鈕")
 
 
 def start_monitor():
@@ -1739,10 +2087,32 @@ def start_monitor():
     if args.heartbeat_interval > 0:
         _hb_str = f"{args.heartbeat_interval // 3600} 小時" if args.heartbeat_interval >= 3600 else f"{args.heartbeat_interval // 60} 分鐘"
         logger.info(f"💓 Pionex 心跳保持已啟用 (每 {_hb_str}自動更新 Token 活性)")
-    if os.environ.get("LINE_CHANNEL_ACCESS_TOKEN") and os.environ.get("LINE_USER_ID"):
-        logger.info("📲 LINE Messaging API 手機推播已啟用")
+    line_token, line_uid = get_line_config()
+    tg_token, tg_chat_id = get_telegram_config()
+    has_line = bool(line_token and line_uid)
+    has_tg = bool(tg_token and tg_chat_id)
+
+    if has_line:
+        is_exhausted = is_line_quota_exhausted()
+        if not is_exhausted:
+            is_full, usage, limit = check_line_quota_api(line_token)
+            if is_full is True:
+                mark_line_quota_exhausted(f"LINE 本月額度已達上限 ({usage}/{limit})")
+                is_exhausted = True
+            elif usage is not None:
+                logger.info(f"📊 LINE 本月推播額度: 已使用 {usage} / 上限 {limit}")
+
+        if is_exhausted:
+            logger.info("⚠️  LINE 本月推播額度已滿！推播目前由 Telegram (TG) 接管")
+        else:
+            logger.info("📲 LINE Messaging API 手機推播已啟用 (主要通道)")
     else:
         logger.info("ℹ️  LINE 手機推播未啟用 (可在 .env 設定 LINE_CHANNEL_ACCESS_TOKEN 與 LINE_USER_ID)")
+
+    if has_tg:
+        logger.info("✈️  Telegram Bot 手機推播已啟用 (備援/次要通道)")
+    else:
+        logger.info("ℹ️  Telegram 手機推播未啟用 (可在 .env 設定 TELEGRAM_BOT_TOKEN 與 TELEGRAM_CHAT_ID)")
     if args.run_duration > 0:
         logger.info(f"⏱️  設定運行時間限制: {args.run_duration} 秒")
     logger.info("⏱️  截圖超時設定: 3 秒")
@@ -1762,11 +2132,28 @@ def start_monitor():
     last_status_time = start_time
     last_refresh_time = start_time - args.refresh_interval  # 啟動時立即刷新一次
     last_dismiss_time = start_time
-    last_login_check_time = start_time - args.login_check_interval + 5  # 啟動 5 秒後執行第一次登入巡檢
     last_heartbeat_time = start_time  # 記錄上次發送心跳時間
-    pionex_is_logged_in = True  # 記錄當前 Pionex 登入狀態
     save_debug_next = True  # 第一次儲存調試影像
     consecutive_failures = 0  # 連續失敗次數
+
+    # 🚀 啟動時立即執行首次 Pionex 登入巡檢（不延遲）
+    pionex_is_logged_in = True
+    last_login_check_time = start_time
+    if args.login_check_interval > 0:
+        logger.info("🔍 [啟動檢查] 正在檢查 Safari 中 Pionex 登入狀態...")
+        check_res = check_pionex_login_status(
+            notify_on_success=False,
+            bring_to_front_if_expired=True,
+        )
+        if check_res is True:
+            pionex_is_logged_in = True
+            last_login_check_time = time.monotonic()
+        elif check_res is False:
+            pionex_is_logged_in = False
+            last_login_check_time = time.monotonic()
+        else:
+            pionex_is_logged_in = None
+            last_login_check_time = time.monotonic()  # 待入迴圈後 30 秒重試
 
     try:
         while True:
@@ -1783,8 +2170,14 @@ def start_monitor():
                         logger.warning(f"⚠️  連續 {consecutive_failures} 次無法截取視窗")
                     last_status_time = current_time
 
-                # 登入狀態巡檢：已登入時每 24 小時檢查；若未登入則每 5 分鐘持續巡檢並重複提醒！
-                current_check_interval = args.login_check_interval if pionex_is_logged_in else args.unlogged_retry_interval
+                # 登入狀態巡檢：已登入時每 24 小時檢查；未登入每 5 分鐘；未確認(Safari未開)每 30 秒
+                if pionex_is_logged_in is True:
+                    current_check_interval = args.login_check_interval
+                elif pionex_is_logged_in is False:
+                    current_check_interval = args.unlogged_retry_interval
+                else:
+                    current_check_interval = 30  # Safari 尚未啟動時，每 30 秒重新巡檢
+
                 if args.login_check_interval > 0 and current_time - last_login_check_time >= current_check_interval:
                     if not _claiming_in_progress:
                         prev_login_state = pionex_is_logged_in
@@ -1794,9 +2187,14 @@ def start_monitor():
                         )
                         if check_res is True:
                             pionex_is_logged_in = True
+                            last_login_check_time = time.monotonic()
                         elif check_res is False:
                             pionex_is_logged_in = False
-                        last_login_check_time = time.monotonic()
+                            last_login_check_time = time.monotonic()
+                        else:
+                            # 檢查未成功（如 Safari 尚未開啟），30 秒後重試
+                            pionex_is_logged_in = None
+                            last_login_check_time = time.monotonic()
 
                 # Pionex 心跳保持：每 30 分鐘自動向 Safari 發送輕量心跳以保持 Token 活性
                 if args.heartbeat_interval > 0 and current_time - last_heartbeat_time >= args.heartbeat_interval:
