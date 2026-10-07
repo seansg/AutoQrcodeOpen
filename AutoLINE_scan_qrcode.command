@@ -256,7 +256,180 @@ try:
     logger.info("✅ Vision OCR 已載入")
 except Exception as e:
     _VISION_AVAILABLE = False
-    logger.warning(f"⚠️  Vision OCR 無法載入: {e}")
+# ────────────────────────────────────────────
+# 大樹熊紅包 6 小時限領規則設定
+# ────────────────────────────────────────────
+DASHUXIONG_COOLDOWN_HOURS = 6.0
+DASHUXIONG_COOLDOWN_SECONDS = DASHUXIONG_COOLDOWN_HOURS * 3600.0
+DASHUXIONG_COOLDOWN_FILE = os.path.join(script_dir, "logs", "dashuxiong_cooldown.json")
+DASHUXIONG_AVATAR_PATH = os.path.join(script_dir, "templates", "dashuxiong_avatar.png")
+
+_dashuxiong_avatar_tmpl = None
+if os.path.exists(DASHUXIONG_AVATAR_PATH):
+    _dashuxiong_avatar_tmpl = cv2.imread(DASHUXIONG_AVATAR_PATH)
+    if _dashuxiong_avatar_tmpl is not None:
+        logger.info(f"✅ 大樹熊金光頭像模板已載入 ({_dashuxiong_avatar_tmpl.shape[1]}x{_dashuxiong_avatar_tmpl.shape[0]})")
+    else:
+        logger.warning("⚠️  無法讀取大樹熊頭像模板檔案")
+else:
+    logger.warning("⚠️  找不到大樹熊頭像模板 templates/dashuxiong_avatar.png")
+
+# 追蹤偵測到的 URL 與 Token 是否由大樹熊發送
+_url_sender_is_dashuxiong = {}
+_token_sender_is_dashuxiong = {}
+
+
+def mark_dashuxiong_sender(url_or_token):
+    """標記指定 URL 或 Token 來自大樹熊"""
+    if not url_or_token:
+        return
+    _url_sender_is_dashuxiong[url_or_token] = True
+    import re
+    m = re.search(r'(?:redPacketToken|bonus_task_id)=([A-Za-z0-9_]+)', str(url_or_token), re.IGNORECASE)
+    if m:
+        _token_sender_is_dashuxiong[m.group(1)] = True
+    elif re.match(r'^[A-Za-z0-9_]{6,12}$', str(url_or_token)):
+        _token_sender_is_dashuxiong[str(url_or_token).upper()] = True
+
+
+def check_is_dashuxiong_sender(url, token=None):
+    """檢查指定 URL 或 Token 是否確認為大樹熊發送"""
+    if _url_sender_is_dashuxiong.get(url, False):
+        return True
+    if token and _token_sender_is_dashuxiong.get(token, False):
+        return True
+    import re
+    m = re.search(r'(?:redPacketToken|bonus_task_id)=([A-Za-z0-9_]+)', str(url), re.IGNORECASE)
+    if m and _token_sender_is_dashuxiong.get(m.group(1), False):
+        return True
+    return False
+
+
+def get_dashuxiong_cooldown_remaining():
+    """檢查大樹熊紅包 6 小時冷卻期剩餘時間。
+    回傳: (is_in_cooldown: bool, remaining_seconds: float, last_claimed_iso: str)
+    """
+    if not os.path.exists(DASHUXIONG_COOLDOWN_FILE):
+        return False, 0.0, ""
+    try:
+        with open(DASHUXIONG_COOLDOWN_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        last_time = float(data.get("last_claimed_timestamp", 0))
+        last_iso = data.get("last_claimed_time_iso", "")
+        elapsed = time.time() - last_time
+        if elapsed < DASHUXIONG_COOLDOWN_SECONDS:
+            return True, DASHUXIONG_COOLDOWN_SECONDS - elapsed, last_iso
+        return False, 0.0, last_iso
+    except Exception as e:
+        logger.debug(f"讀取大樹熊冷卻紀錄失敗: {e}")
+        return False, 0.0, ""
+
+
+def record_dashuxiong_claim(token_or_url=""):
+    """記錄本次成功領取（或開啟）大樹熊紅包的時間戳記到 JSON 檔。"""
+    now = time.time()
+    iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    history = []
+    if os.path.exists(DASHUXIONG_COOLDOWN_FILE):
+        try:
+            with open(DASHUXIONG_COOLDOWN_FILE, "r", encoding="utf-8") as f:
+                old = json.load(f)
+                history = old.get("history", [])
+        except Exception:
+            pass
+
+    history.append({
+        "timestamp": now,
+        "time_iso": iso,
+        "token_or_url": token_or_url,
+    })
+    history = history[-50:]
+
+    data = {
+        "last_claimed_timestamp": now,
+        "last_claimed_time_iso": iso,
+        "last_claimed_token": token_or_url,
+        "cooldown_hours": DASHUXIONG_COOLDOWN_HOURS,
+        "history": history,
+    }
+    try:
+        with open(DASHUXIONG_COOLDOWN_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        logger.info(f"💾 [大樹熊冷卻] 已更新領取時間戳: {iso} (6 小時內將跳過他的新紅包)")
+    except Exception as e:
+        logger.error(f"❌ 寫入大樹熊冷卻紀錄失敗: {e}")
+
+
+def is_dashuxiong_sender(frame, message_rect):
+    """檢查指定訊息位置的發送者是否為大樹熊（即使隨時改名，透過金光大樹頭像特徵比對識別）。
+    message_rect: (x, y, w, h)
+    回傳: (is_match: bool, score: float, match_reason: str)
+    """
+    if frame is None or _dashuxiong_avatar_tmpl is None:
+        return False, 0.0, ""
+
+    try:
+        rx, ry, rw, rh = message_rect
+        fh, fw = frame.shape[:2]
+
+        # 若訊息在右半邊（rx > fw * 0.55），代表是使用者自己發出的訊息，非大樹熊
+        if rx > fw * 0.55:
+            return False, 0.0, "own_message"
+
+        # 發送者頭像通常在訊息左側 (x: 0 ~ max(rx + 40, 260)) 以及訊息上方到略下方 (y: ry - 140 ~ ry + 180)
+        x1 = 0
+        x2 = min(fw, max(rx + 40, 260))
+        y1 = max(0, ry - 140)
+        y2 = min(fh, ry + 180)
+
+        sender_zone = frame[y1:y2, x1:x2]
+        th, tw = _dashuxiong_avatar_tmpl.shape[:2]
+        min_th = int(th * 0.80)
+        min_tw = int(tw * 0.80)
+        if sender_zone.shape[0] < min_th or sender_zone.shape[1] < min_tw:
+            return False, 0.0, ""
+
+        best_score = 0.0
+        # 多尺度比對 (0.82x ~ 1.20x) 容忍不同視窗縮放比例
+        for scale in [0.82, 0.90, 1.0, 1.10, 1.20]:
+            target_w = int(tw * scale)
+            target_h = int(th * scale)
+            if target_w > sender_zone.shape[1] or target_h > sender_zone.shape[0]:
+                continue
+            scaled_tmpl = cv2.resize(
+                _dashuxiong_avatar_tmpl,
+                (target_w, target_h),
+                interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC,
+            )
+            res = cv2.matchTemplate(sender_zone, scaled_tmpl, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, _ = cv2.minMaxLoc(res)
+            if max_val > best_score:
+                best_score = max_val
+
+        if best_score >= 0.72:
+            return True, best_score, "avatar_match"
+
+        # 輔助：若文字 OCR 中在該區域出現「大樹熊」或「大樹」，亦視為命中（當頭貼被局部遮蔽時的備援）
+        if _VISION_AVAILABLE:
+            ok, pbuf = cv2.imencode(".png", sender_zone)
+            if ok:
+                import Foundation
+                from Vision import VNRecognizeTextRequest, VNImageRequestHandler
+                pdata = Foundation.NSData.dataWithBytes_length_(pbuf.tobytes(), len(pbuf))
+                req = VNRecognizeTextRequest.alloc().init()
+                req.setRecognitionLevel_(0)
+                req.setRecognitionLanguages_(['zh-Hant', 'zh-Hans'])
+                hnd = VNImageRequestHandler.alloc().initWithData_options_(pdata, None)
+                if hnd.performRequests_error_([req], None):
+                    for obs in (req.results() or []):
+                        for c in obs.topCandidates_(1):
+                            if "大樹" in c.string() or "樹熊" in c.string():
+                                return True, 1.0, f"name_match: {c.string()}"
+
+        return False, best_score, "no_match"
+    except Exception as e:
+        logger.debug(f"大樹熊特徵辨識例外: {e}")
+        return False, 0.0, ""
 
 
 def _take_fullscreen():
@@ -557,6 +730,16 @@ def extract_pionex_cards_in_frame(frame):
             has_8 = {t for t in card_tokens if len(t) == 8}
             if has_8:
                 card_tokens = has_8
+
+            # 檢查此卡片是否由大樹熊發送（即使改名，依金光大樹頭像特徵識別）
+            is_dsx, dsx_score, dsx_reason = is_dashuxiong_sender(frame, (x, y, w, h))
+            for code in card_tokens:
+                passphrase_url = f"https://link.pionex.com/?url=https%3A%2F%2Fwww.pionex.com%2Fzh-TW%2Fred-packet&page=RedPacket&redPacketToken={code}"
+                if is_dsx:
+                    mark_dashuxiong_sender(passphrase_url)
+                    mark_dashuxiong_sender(code)
+                    logger.info(f"   👤 [發送者識別] 卡片「{code}」經頭像特徵確認為「大樹熊」發送 (匹配度: {dsx_score:.2f})")
+
             tokens.update(card_tokens)
 
     except Exception as e:
@@ -707,6 +890,8 @@ def detect_text_links(frame):
                 })
                 raw_texts.append(txt)
 
+        fh, fw = frame.shape[:2]
+
         # 2. 偵測並提取紅包文字密語（支援新版卡片截圖樣式與文字密語）
         passphrases = extract_pionex_passphrases(obs_items)
         for code in passphrases:
@@ -714,19 +899,55 @@ def detect_text_links(frame):
             logger.info(f"   🔑 OCR 偵測到紅包密語: 「{code}」 -> {passphrase_url}")
             found_urls.append(passphrase_url)
 
+            # 尋找該密語在畫面中的位置並檢查發送者特徵
+            code_obs = [it for it in obs_items if code in it['text'].upper()]
+            if code_obs:
+                m = code_obs[0]
+                px = int(m['x'] * fw)
+                py = int((1.0 - m['y'] - m['h']) * fh)
+                pw = int(m['w'] * fw)
+                ph = int(m['h'] * fh)
+                is_dsx, dsx_score, _ = is_dashuxiong_sender(frame, (px, py, pw, ph))
+                if is_dsx:
+                    mark_dashuxiong_sender(passphrase_url)
+                    mark_dashuxiong_sender(code)
+                    logger.info(f"   👤 [發送者識別] 密語「{code}」經頭像特徵確認為「大樹熊」發送 (匹配度: {dsx_score:.2f})")
+
         # 3. 嘗試組合所有 OCR 文字進行強效模糊修復提取完整或重組 Pionex URL
         url = extract_pionex_url(raw_texts)
         if url:
             logger.info(f"   🔗 OCR 偵測到連結: {url}")
             found_urls.append(url)
+            # 尋找與連結相關的文字方塊位置
+            url_obs = [it for it in obs_items if "pionex" in it['text'].lower() or any(k in it['text'].lower() for k in ['redpackettoken', 'bonus'])]
+            if url_obs:
+                m = url_obs[0]
+                px = int(m['x'] * fw)
+                py = int((1.0 - m['y'] - m['h']) * fh)
+                pw = int(m['w'] * fw)
+                ph = int(m['h'] * fh)
+                is_dsx, dsx_score, _ = is_dashuxiong_sender(frame, (px, py, pw, ph))
+                if is_dsx:
+                    mark_dashuxiong_sender(url)
+                    logger.info(f"   👤 [發送者識別] 連結「{url}」經頭像特徵確認為「大樹熊」發送 (匹配度: {dsx_score:.2f})")
             return list(dict.fromkeys(found_urls))
 
         # 4. 備用：單行逐一檢測
-        for text in raw_texts:
+        for idx, text in enumerate(raw_texts):
             url = extract_pionex_url([text])
             if url:
                 logger.info(f"   🔗 OCR 偵測到連結 (單行): {url}")
                 found_urls.append(url)
+                if idx < len(obs_items):
+                    m = obs_items[idx]
+                    px = int(m['x'] * fw)
+                    py = int((1.0 - m['y'] - m['h']) * fh)
+                    pw = int(m['w'] * fw)
+                    ph = int(m['h'] * fh)
+                    is_dsx, dsx_score, _ = is_dashuxiong_sender(frame, (px, py, pw, ph))
+                    if is_dsx:
+                        mark_dashuxiong_sender(url)
+                        logger.info(f"   👤 [發送者識別] 連結「{url}」經頭像特徵確認為「大樹熊」發送 (匹配度: {dsx_score:.2f})")
 
         return list(dict.fromkeys(found_urls))
     except Exception as e:
@@ -1788,6 +2009,16 @@ def detect_qrcodes(frame, save_debug=False):
             for r in results:
                 if r.valid and r.text:
                     all_urls.add(r.text)
+                    try:
+                        xs = [r.position.top_left.x, r.position.top_right.x, r.position.bottom_right.x, r.position.bottom_left.x]
+                        ys = [r.position.top_left.y, r.position.top_right.y, r.position.bottom_right.y, r.position.bottom_left.y]
+                        rect = (min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+                        is_dsx, dsx_score, _ = is_dashuxiong_sender(frame, rect)
+                        if is_dsx:
+                            mark_dashuxiong_sender(r.text)
+                            logger.info(f"   👤 [發送者識別] QR Code 經頭像特徵確認為「大樹熊」發送 (匹配度: {dsx_score:.2f})")
+                    except Exception:
+                        pass
             if all_urls:
                 logger.info(f"   ✅ zxing 原始影像偵測到 {len(all_urls)} 個 QR codes")
                 return all_urls
@@ -1801,7 +2032,16 @@ def detect_qrcodes(frame, save_debug=False):
             if decoded_objs:
                 logger.info(f"   ✅ pyzbar 原始影像偵測到 {len(decoded_objs)} 個 QR codes")
                 for obj in decoded_objs:
-                    all_urls.add(obj.data.decode("utf-8"))
+                    txt = obj.data.decode("utf-8")
+                    all_urls.add(txt)
+                    try:
+                        rect = (obj.rect.left, obj.rect.top, obj.rect.width, obj.rect.height)
+                        is_dsx, dsx_score, _ = is_dashuxiong_sender(frame, rect)
+                        if is_dsx:
+                            mark_dashuxiong_sender(txt)
+                            logger.info(f"   👤 [發送者識別] QR Code 經頭像特徵確認為「大樹熊」發送 (匹配度: {dsx_score:.2f})")
+                    except Exception:
+                        pass
                 return all_urls
         except Exception as e:
             logger.debug(f"pyzbar 偵測例外: {e}")
@@ -1809,12 +2049,23 @@ def detect_qrcodes(frame, save_debug=False):
     # 3. 嘗試前處理後的影像
     processed_frames = preprocess_image(frame)
     for i, processed in enumerate(processed_frames):
+        scale_div = 2.0 if i > 0 else 1.0
         if _ZXING_AVAILABLE:
             try:
                 results = zxingcpp.read_barcodes(processed, formats=zxingcpp.BarcodeFormat.QRCode)
                 for r in results:
                     if r.valid and r.text:
                         all_urls.add(r.text)
+                        try:
+                            xs = [r.position.top_left.x / scale_div, r.position.top_right.x / scale_div, r.position.bottom_right.x / scale_div, r.position.bottom_left.x / scale_div]
+                            ys = [r.position.top_left.y / scale_div, r.position.top_right.y / scale_div, r.position.bottom_right.y / scale_div, r.position.bottom_left.y / scale_div]
+                            rect = (int(min(xs)), int(min(ys)), int(max(xs) - min(xs)), int(max(ys) - min(ys)))
+                            is_dsx, dsx_score, _ = is_dashuxiong_sender(frame, rect)
+                            if is_dsx:
+                                mark_dashuxiong_sender(r.text)
+                                logger.info(f"   👤 [發送者識別] QR Code 經頭像特徵確認為「大樹熊」發送 (匹配度: {dsx_score:.2f})")
+                        except Exception:
+                            pass
                 if all_urls:
                     logger.info(f"   ✅ zxing 前處理方法 {i+1} 偵測到 {len(all_urls)} 個 QR codes")
                     return all_urls
@@ -1829,7 +2080,16 @@ def detect_qrcodes(frame, save_debug=False):
                         f"   ✅ pyzbar 前處理方法 {i+1} 偵測到 {len(decoded_objs)} 個 QR codes"
                     )
                     for obj in decoded_objs:
-                        all_urls.add(obj.data.decode("utf-8"))
+                        txt = obj.data.decode("utf-8")
+                        all_urls.add(txt)
+                        try:
+                            rect = (int(obj.rect.left / scale_div), int(obj.rect.top / scale_div), int(obj.rect.width / scale_div), int(obj.rect.height / scale_div))
+                            is_dsx, dsx_score, _ = is_dashuxiong_sender(frame, rect)
+                            if is_dsx:
+                                mark_dashuxiong_sender(txt)
+                                logger.info(f"   👤 [發送者識別] QR Code 經頭像特徵確認為「大樹熊」發送 (匹配度: {dsx_score:.2f})")
+                        except Exception:
+                            pass
                     return all_urls
             except Exception:
                 pass
@@ -2363,6 +2623,19 @@ def start_monitor():
     if args.run_duration > 0:
         logger.info(f"⏱️  設定運行時間限制: {args.run_duration} 秒")
     logger.info("⏱️  截圖超時設定: 3 秒")
+
+    # 顯示大樹熊限領規則冷卻狀態
+    is_cd, rem_sec, last_iso = get_dashuxiong_cooldown_remaining()
+    if is_cd:
+        rem_hours = rem_sec / 3600.0
+        rem_min = int(rem_sec / 60)
+        logger.info(f"⏳ 大樹熊紅包冷卻中 (上次領取: {last_iso}，尚餘 {rem_hours:.1f} 小時 / {rem_min} 分鐘)")
+    else:
+        if last_iso:
+            logger.info(f"✅ 大樹熊紅包冷卻已就緒 (上次領取: {last_iso}，已滿 {DASHUXIONG_COOLDOWN_HOURS:g} 小時可領取)")
+        else:
+            logger.info(f"✅ 大樹熊紅包冷卻已就緒 (尚無領取紀錄，可隨時領取)")
+
     logger.info("=" * 50 + "\n")
 
     # 發送啟動系統通知
@@ -2497,13 +2770,33 @@ def start_monitor():
                         # 用 redPacketToken 或 bonus_task_id 去重（同一連結參數順序可能不同）
                         import re as _re
                         _token_match = _re.search(r'(?:redPacketToken|bonus_task_id)=([A-Za-z0-9_]+)', url, _re.IGNORECASE)
-                        if _token_match and _token_match.group(1) in processed_tokens:
+                        current_token = _token_match.group(1) if _token_match else None
+                        if current_token and current_token in processed_tokens:
                             processed_urls.add(url)
                             continue
+
+                        # 檢查是否為大樹熊發送的紅包（6 小時限領規則）
+                        is_from_dashuxiong = check_is_dashuxiong_sender(url, current_token)
+                        if is_from_dashuxiong:
+                            is_cd, rem_sec, last_iso = get_dashuxiong_cooldown_remaining()
+                            if is_cd:
+                                rem_min = max(1, int(rem_sec / 60))
+                                rem_hours = rem_sec / 3600.0
+                                logger.warning(
+                                    f"⏳ [大樹熊限領規則] 偵測到大樹熊紅包: {url}（來源: 「{source_win}」），"
+                                    f"距離上次領取未滿 {DASHUXIONG_COOLDOWN_HOURS:g} 小時 (尚餘 {rem_hours:.1f} 小時 / {rem_min} 分鐘)，跳過領取！"
+                                )
+                                processed_urls.add(url)
+                                if current_token:
+                                    processed_tokens.add(current_token)
+                                continue
+                            else:
+                                logger.info(f"🎯 [大樹熊限領規則] 偵測到大樹熊紅包: {url}，已超過 {DASHUXIONG_COOLDOWN_HOURS:g} 小時冷卻期，允許領取！")
+
                         # 記錄原始 URL 避免重複處理
                         processed_urls.add(url)
-                        if _token_match:
-                            processed_tokens.add(_token_match.group(1))
+                        if current_token:
+                            processed_tokens.add(current_token)
                         # 修正 pionexapp.com → pionex.com（前者是 app deep link，桌面瀏覽器會黑畫面）
                         url = url.replace("pionexapp.com", "pionex.com")
                         logger.info(f"🎯 [發現新紅包!] 來源視窗: 「{source_win}」, 連結: {url}")
@@ -2554,6 +2847,8 @@ def start_monitor():
                                 if browser_app:
                                     logger.debug(f"⚠️  {browser_app} 無法使用，改用系統預設瀏覽器")
                         if opened:
+                            if is_from_dashuxiong:
+                                record_dashuxiong_claim(current_token or url)
                             # 在背景執行緒自動點擊紅包按鈕，不阻塞監控迴圈
                             threading.Thread(
                                 target=auto_click_pionex_buttons,
