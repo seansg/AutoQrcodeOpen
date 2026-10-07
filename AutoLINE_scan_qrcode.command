@@ -2786,6 +2786,25 @@ def start_monitor():
                                     f"⏳ [大樹熊限領規則] 偵測到大樹熊紅包: {url}（來源: 「{source_win}」），"
                                     f"距離上次領取未滿 {DASHUXIONG_COOLDOWN_HOURS:g} 小時 (尚餘 {rem_hours:.1f} 小時 / {rem_min} 分鐘)，跳過領取！"
                                 )
+                                # 發送系統桌面通知
+                                safe_win = str(source_win).replace('"', '')
+                                subprocess.run([
+                                    'osascript', '-e',
+                                    f'display notification "偵測到大樹熊紅包（來源: 「{safe_win}」），冷卻中跳過領取（尚餘 {rem_hours:.1f} 小時 / {rem_min} 分鐘）" with title "大樹熊限領通知"'
+                                ], capture_output=True)
+
+                                # 發送手機推播訊息（LINE / Telegram）通知使用者
+                                push_msg = (
+                                    f"⏳ 【大樹熊紅包 - 6小時冷卻中跳過】\n\n"
+                                    f"來源視窗: 「{source_win}」\n"
+                                    f"上次領取: {last_iso}\n"
+                                    f"冷卻剩餘: {rem_hours:.1f} 小時 ({rem_min} 分鐘)\n"
+                                    f"紅包代碼: {current_token or '無'}\n"
+                                    f"原始連結: {url}\n\n"
+                                    f"ℹ️ 依規則 6 小時內僅自動領取一次，本次依規則跳過自動領取。"
+                                )
+                                send_push_notification(push_msg)
+
                                 processed_urls.add(url)
                                 if current_token:
                                     processed_tokens.add(current_token)
