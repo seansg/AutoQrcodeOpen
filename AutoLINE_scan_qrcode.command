@@ -368,18 +368,17 @@ def _capture_window_by_id_fallback(window_id):
         return None
 
 
-# 掃描 QR code / 文字連結的來源視窗（owner 名稱關鍵字）。
-# 預設只掃 LINE 聊天視窗——紅包 QR/連結只會出現在這裡。掃瀏覽器視窗又大又慢。
-# 帶 --scan-dia 時額外掃 Dia 瀏覽器（大視窗，每個約多 0.5~1.5 秒/輪）。
-SCAN_WINDOW_OWNERS = ["LINE"]
+# 掃描 QR code / 文字連結 / 密語的來源視窗（owner 名稱關鍵字）。
+# 預設支援所有通訊軟體聊天室（LINE 所有群組與獨立視窗、Telegram、Discord、WeChat 等），不侷限單一聊天室。
+SCAN_WINDOW_OWNERS = ["LINE", "Telegram", "Discord", "WeChat"]
 if args.scan_dia:
     SCAN_WINDOW_OWNERS.append("Dia")
     logger.info("🔍 已啟用掃描 Dia 瀏覽器 QR code")
 
 
 def get_line_window_image():
-    """截取掃描來源視窗畫面（LINE / Dia，直接截取指定視窗，即使被遮住也能截取）
-    回傳 list of (frame, window_id, bounds) 或 None"""
+    """截取所有監控來源視窗畫面（LINE 所有群組/獨立聊天室/主視窗、Telegram 等，即使被遮住或非焦點也能截取）
+    回傳 list of (frame, window_id, bounds, name) 或 None"""
     try:
         options = Quartz.kCGWindowListOptionAll
         window_list = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID)
@@ -387,14 +386,15 @@ def get_line_window_image():
         line_windows = []
         for window in window_list:
             owner = window.get("kCGWindowOwnerName", "")
-            if any(name in owner for name in SCAN_WINDOW_OWNERS):
+            if any(name.lower() in owner.lower() for name in SCAN_WINDOW_OWNERS):
                 bounds = window.get("kCGWindowBounds", {})
-                win_name = window.get("kCGWindowName", "")
-                # 掃描所有有效視窗（包含 LINE 主視窗與獨立聊天視窗，排除隱藏小元件視窗）
-                if bounds.get("Width", 0) > 340 and bounds.get("Height", 0) > 340:
+                win_name = window.get("kCGWindowName", "").strip()
+                # 掃描所有有效聊天視窗（包含 LINE 主視窗、所有群組與個別聊天室，門檻放寬至 200px 確保不漏任何縮小視窗）
+                if bounds.get("Width", 0) >= 200 and bounds.get("Height", 0) >= 200:
+                    display_name = f"{owner}: {win_name}" if win_name else f"{owner} 主視窗"
                     line_windows.append({
                         "window_id": window.get("kCGWindowNumber", 0),
-                        "name": win_name if win_name.strip() else "LINE Main",
+                        "name": display_name,
                         "owner": owner,
                         "bounds": bounds,
                     })
@@ -404,10 +404,9 @@ def get_line_window_image():
 
         all_frames = []
         for window_info in line_windows:
-            logger.debug(f"掃描視窗: {window_info['owner']} 「{window_info['name']}」")
             frame = _capture_window_by_id(window_info["window_id"])
             if frame is not None:
-                all_frames.append((frame, window_info["window_id"], window_info["bounds"]))
+                all_frames.append((frame, window_info["window_id"], window_info["bounds"], window_info["name"]))
 
         return all_frames if all_frames else None
 
@@ -2262,6 +2261,7 @@ def start_monitor():
     last_heartbeat_time = start_time  # 記錄上次發送心跳時間
     save_debug_next = True  # 第一次儲存調試影像
     consecutive_failures = 0  # 連續失敗次數
+    last_logged_windows = None  # 記錄當前監控的視窗列表
 
     # 🚀 啟動時立即執行首次 Pionex 登入巡檢（不延遲）
     pionex_is_logged_in = True
@@ -2344,25 +2344,34 @@ def start_monitor():
                 if frames is not None:
                     consecutive_failures = 0  # 重置失敗計數
                     
-                    # 處理所有視窗的截圖
-                    current_urls = set()
-                    for frame, window_id, bounds in frames:
+                    # 追蹤視窗變動，即時記錄當前同步監控中的所有聊天視窗
+                    current_win_names = [f[3] for f in frames]
+                    if current_win_names != last_logged_windows:
+                        last_logged_windows = current_win_names
+                        logger.info(f"🪟 [全視窗同步監控] 當前共監控 {len(frames)} 個聊天室/視窗: {', '.join([f'「{name}」' for name in current_win_names])}")
+
+                    # 處理所有視窗的截圖 (url -> 來源視窗名稱)
+                    current_urls = {}
+                    for frame, window_id, bounds, win_name in frames:
                         # 畫面沒變就跳過偵測（已處理過的 URL 由 processed_urls 去重）
                         if _frame_unchanged(window_id, frame):
                             continue
                         # 使用增強的 QR code 偵測
                         urls = detect_qrcodes(frame, save_debug=save_debug_next)
-                        current_urls.update(urls)
+                        for u in urls:
+                            current_urls[u] = win_name
 
-                        # OCR 偵測文字連結（重用同一張截圖）
+                        # OCR 偵測文字連結與密語（重用同一張截圖）
                         text_urls = detect_text_links(frame)
-                        current_urls.update(text_urls)
+                        for u in text_urls:
+                            current_urls[u] = win_name
                         
                     save_debug_next = False  # 只儲存第一次的調試影像
 
-                    # 找出新出現且從未處理過的 QR codes
-                    new_urls = current_urls - processed_urls
+                    # 找出新出現且從未處理過的 QR codes / 密語連結
+                    new_urls = set(current_urls.keys()) - processed_urls
                     for url in new_urls:
+                        source_win = current_urls.get(url, "聊天視窗")
                         # 用 redPacketToken 或 bonus_task_id 去重（同一連結參數順序可能不同）
                         import re as _re
                         _token_match = _re.search(r'(?:redPacketToken|bonus_task_id)=([A-Za-z0-9_]+)', url, _re.IGNORECASE)
@@ -2375,7 +2384,7 @@ def start_monitor():
                             processed_tokens.add(_token_match.group(1))
                         # 修正 pionexapp.com → pionex.com（前者是 app deep link，桌面瀏覽器會黑畫面）
                         url = url.replace("pionexapp.com", "pionex.com")
-                        logger.info(f"🎯 偵測到新連結: {url}")
+                        logger.info(f"🎯 [發現新紅包!] 來源視窗: 「{source_win}」, 連結: {url}")
 
                         # 只處理派網紅包或體驗金/任務活動連結
                         url_lower = url.lower()
@@ -2401,7 +2410,7 @@ def start_monitor():
                         
                         # 發送系統通知
                         notification_title = "LINE QR Code 監控"
-                        notification_message = f"偵測到 QR Code"
+                        notification_message = f"偵測到紅包（來自「{source_win}」）"
                         subprocess.run([
                             'osascript', '-e',
                             f'display notification "{notification_message}" with title "{notification_title}"'
