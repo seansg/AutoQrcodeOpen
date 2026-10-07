@@ -18,6 +18,7 @@ import tempfile
 import threading
 import gc
 import objc
+import re
 from datetime import datetime
 
 # ────────────────────────────────────────────
@@ -463,8 +464,109 @@ def get_system_idle_time():
         return 0.0
 
 
+def extract_pionex_cards_in_frame(frame):
+    """從影像中偵測 Pionex 紅包創建卡片（橘色主體 + 白色卡片），並以增強 OCR 提取 8 字元密語代碼。
+    回傳 set of tokens（如 {'DFU2N2KV', 'YYRE6DMA'}）。
+    """
+    tokens = set()
+    if not _VISION_AVAILABLE or frame is None or frame.shape[0] < 100 or frame.shape[1] < 100:
+        return tokens
+
+    try:
+        import re
+        import numpy as np
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        # 匹配派網特色橘色卡片主色調
+        mask = cv2.inRange(hsv, np.array([7, 130, 150]), np.array([25, 255, 255]))
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+        closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+        cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        import Foundation
+        from Vision import VNRecognizeTextRequest, VNImageRequestHandler
+
+        def _ocr_strip(img_strip):
+            if img_strip is None or img_strip.shape[0] < 6 or img_strip.shape[1] < 20:
+                return []
+            ok, pbuf = cv2.imencode(".png", img_strip)
+            if not ok:
+                return []
+            pdata = Foundation.NSData.dataWithBytes_length_(pbuf.tobytes(), len(pbuf))
+            req = VNRecognizeTextRequest.alloc().init()
+            req.setRecognitionLevel_(0)
+            req.setUsesLanguageCorrection_(False)
+            req.setRecognitionLanguages_(['en-US'])
+            hnd = VNImageRequestHandler.alloc().initWithData_options_(pdata, None)
+            if not hnd.performRequests_error_([req], None):
+                return []
+            results = req.results()
+            if not results:
+                return []
+            out = []
+            for obs in results:
+                cands = obs.topCandidates_(1)
+                if cands:
+                    out.append(cands[0].string())
+            return out
+
+        for c in cnts:
+            area = cv2.contourArea(c)
+            if area < 8000:
+                continue
+            x, y, w, h = cv2.boundingRect(c)
+            aspect = h / float(w)
+            if not (1.1 <= aspect <= 3.5 and w >= 80 and h >= 140):
+                continue
+
+            card = frame[y:y+h, x:x+w]
+            card_tokens = set()
+
+            # 策略 A: 針對標準橘色卡片全幅直接截取密語行 (73% ~ 87%)
+            row = card[int(0.73 * h):int(0.87 * h), :]
+            if row.shape[0] >= 10 and row.shape[1] >= 20:
+                row_up = cv2.resize(row, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+                gray = cv2.cvtColor(row_up, cv2.COLOR_BGR2GRAY)
+                norm = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
+                for txt in _ocr_strip(norm):
+                    for m in re.finditer(r'\b([A-Za-z0-9]{6,12})\b', txt):
+                        cand = m.group(1).upper()
+                        if cand.lower() not in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'pionex']:
+                            card_tokens.add(cand)
+
+            # 策略 B: 若策略 A 未找到 8 字元密語，嘗試定位卡片內的白色資訊子卡片
+            if not any(len(t) == 8 for t in card_tokens):
+                white_mask = cv2.inRange(card, np.array([220, 220, 220]), np.array([255, 255, 255]))
+                w_cnts, _ = cv2.findContours(white_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                for wc in w_cnts:
+                    if cv2.contourArea(wc) > 8000:
+                        wx, wy, ww, wh = cv2.boundingRect(wc)
+                        if ww >= int(0.65 * w) and wh >= int(0.25 * h):
+                            subcard = card[wy:wy+wh, wx:wx+ww]
+                            sub_row = subcard[int(0.68 * wh):int(0.86 * wh), :]
+                            sub_up = cv2.resize(sub_row, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+                            sub_gray = cv2.cvtColor(sub_up, cv2.COLOR_BGR2GRAY)
+                            sub_norm = cv2.normalize(sub_gray, None, 0, 255, cv2.NORM_MINMAX)
+                            for txt in _ocr_strip(sub_norm):
+                                for m in re.finditer(r'\b([A-Za-z0-9]{6,12})\b', txt):
+                                    cand = m.group(1).upper()
+                                    if cand.lower() not in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'pionex']:
+                                        card_tokens.add(cand)
+                            break
+
+            # 優先保留 8 字元標準長度密語
+            has_8 = {t for t in card_tokens if len(t) == 8}
+            if has_8:
+                card_tokens = has_8
+            tokens.update(card_tokens)
+
+    except Exception as e:
+        logger.debug(f"Pionex 卡片視覺辨識例外: {e}")
+
+    return tokens
+
+
 def extract_pionex_passphrases(items):
-    """從 Vision OCR 辨識結果中提取所有 Pionex 紅包密語（如 YYRE6DMA）。
+    """從 Vision OCR 辨識結果中提取所有 Pionex 紅包密語（如 YYRE6DMA、DFU2N2KV）。
     支援：
     1. 純文字單行比對（複製紅包密語 YYRE6DMA、密語：YYRE6DMA 等）
     2. 空間關聯比對（紅包創建成功 UI 卡片：左側「複製紅包密語」，同行右側或正下方為密語代碼）
@@ -484,8 +586,9 @@ def extract_pionex_passphrases(items):
             formatted.append(it)
 
     single_line_patterns = [
-        r'(?:複製|复制)?(?:紅包|红包)?(?:密[語语碼码]|口.*密[語语碼码])[\s:：【\[\(\"\'「『是為为]*([A-Za-z0-9]{6,12})',
+        r'(?:[複製复制臺欄機製][製絮智]?|[口凸])?\s*(?:紅包|红包|[紅財][包位怡]?)?\s*(?:密[語语碼码]|[曲密][語話誌間]?)\s*[\s:：【\[\(\"\'「『是為为]*([A-Za-z0-9]{6,12})',
         r'密[語语碼码][\s:：【\[\(\"\'「『是為为]*([A-Za-z0-9]{6,12})',
+        r'紅包[^\w\s]*密[語语][\s:：]*([A-Za-z0-9]{6,12})',
     ]
 
     # 1. 單行逐一比對
@@ -494,7 +597,7 @@ def extract_pionex_passphrases(items):
         for p in single_line_patterns:
             for m in re.finditer(p, t, re.IGNORECASE):
                 code = m.group(1).strip().upper()
-                if len(code) >= 6 and code.lower() not in ['button', 'cancel', 'submit', 'delete', 'update']:
+                if len(code) >= 6 and code.lower() not in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'pionex']:
                     passphrases.add(code)
 
     # 2. 空間關聯比對（針對卡片 UI：標籤在左，密語在同行右側或正下方）
@@ -502,6 +605,11 @@ def extract_pionex_passphrases(items):
         it for it in formatted
         if re.search(r'密[語语碼码]', it['text'])
     ]
+    if not label_items:
+        label_items = [
+            it for it in formatted
+            if re.search(r'(?:[複製复制臺欄機製][製絮智]?|[口凸])\s*(?:紅包|红包|[紅財][包位怡]?)?\s*(?:密[語语碼码]|[曲密][語話誌間]?)', it['text'])
+        ]
     if not label_items:
         label_items = [
             it for it in formatted
@@ -517,7 +625,7 @@ def extract_pionex_passphrases(items):
             c_text = candidate['text'].strip()
             if not re.match(r'^[A-Za-z0-9]{6,12}$', c_text):
                 continue
-            if c_text.lower() in ['button', 'cancel', 'submit', 'delete', 'update']:
+            if c_text.lower() in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'pionex']:
                 continue
 
             # 同一行且在右側
@@ -535,23 +643,39 @@ def extract_pionex_passphrases(items):
     for p in single_line_patterns:
         for m in re.finditer(p, combined, re.IGNORECASE):
             code = m.group(1).strip().upper()
-            if len(code) >= 6 and code.lower() not in ['button', 'cancel', 'submit', 'delete', 'update']:
+            if len(code) >= 6 and code.lower() not in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'pionex']:
                 passphrases.add(code)
+
+    # 優先保留 8 字元標準密語
+    has_8 = {p for p in passphrases if len(p) == 8}
+    if has_8:
+        passphrases = has_8
 
     return passphrases
 
 
 def detect_text_links(frame):
-    """用 Vision OCR 偵測 LINE 視窗截圖中的 Pionex 紅包文字連結與密語卡片，回傳 URL 列表。
+    """用 Vision OCR 與卡片視覺辨識偵測 LINE 視窗截圖中的 Pionex 紅包文字連結與密語卡片，回傳 URL 列表。
     直接重用已截取的畫面（numpy BGR），避免重複截圖。"""
     if not _VISION_AVAILABLE or frame is None:
         return []
     try:
         if frame.shape[0] < 10 or frame.shape[1] < 10:
             return []
+
+        found_urls = []
+
+        # 0. 優先執行 Pionex 卡片視覺增強辨識（直接定位橘色紅包卡片與密語行，3x 銳化高對比 OCR）
+        card_tokens = extract_pionex_cards_in_frame(frame)
+        for code in card_tokens:
+            passphrase_url = f"https://link.pionex.com/?url=https%3A%2F%2Fwww.pionex.com%2Fzh-TW%2Fred-packet&page=RedPacket&redPacketToken={code}"
+            logger.info(f"   🎴 卡片視覺辨識偵測到紅包密語: 「{code}」 -> {passphrase_url}")
+            found_urls.append(passphrase_url)
+
+        # 1. 執行全視窗文字 OCR（辨識一般文字訊息連結、文字密語）
         ok, png_buf = cv2.imencode(".png", frame)
         if not ok:
-            return []
+            return list(dict.fromkeys(found_urls))
         import Foundation
         png_data = Foundation.NSData.dataWithBytes_length_(png_buf.tobytes(), len(png_buf))
 
@@ -562,10 +686,10 @@ def detect_text_links(frame):
         handler = VNImageRequestHandler.alloc().initWithData_options_(png_data, None)
         success = handler.performRequests_error_([request], None)
         if not success:
-            return []
+            return list(dict.fromkeys(found_urls))
         results = request.results()
         if not results:
-            return []
+            return list(dict.fromkeys(found_urls))
 
         obs_items = []
         raw_texts = []
@@ -583,23 +707,21 @@ def detect_text_links(frame):
                 })
                 raw_texts.append(txt)
 
-        found_urls = []
-
-        # 1. 偵測並提取紅包密語（支援新版卡片截圖樣式與文字密語）
+        # 2. 偵測並提取紅包文字密語（支援新版卡片截圖樣式與文字密語）
         passphrases = extract_pionex_passphrases(obs_items)
         for code in passphrases:
             passphrase_url = f"https://link.pionex.com/?url=https%3A%2F%2Fwww.pionex.com%2Fzh-TW%2Fred-packet&page=RedPacket&redPacketToken={code}"
             logger.info(f"   🔑 OCR 偵測到紅包密語: 「{code}」 -> {passphrase_url}")
             found_urls.append(passphrase_url)
 
-        # 2. 嘗試組合所有 OCR 文字進行強效模糊修復提取完整或重組 Pionex URL
+        # 3. 嘗試組合所有 OCR 文字進行強效模糊修復提取完整或重組 Pionex URL
         url = extract_pionex_url(raw_texts)
         if url:
             logger.info(f"   🔗 OCR 偵測到連結: {url}")
             found_urls.append(url)
             return list(dict.fromkeys(found_urls))
 
-        # 3. 備用：單行逐一檢測
+        # 4. 備用：單行逐一檢測
         for text in raw_texts:
             url = extract_pionex_url([text])
             if url:
