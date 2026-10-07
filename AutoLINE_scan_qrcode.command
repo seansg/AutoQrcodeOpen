@@ -464,8 +464,86 @@ def get_system_idle_time():
         return 0.0
 
 
+def extract_pionex_passphrases(items):
+    """從 Vision OCR 辨識結果中提取所有 Pionex 紅包密語（如 YYRE6DMA）。
+    支援：
+    1. 純文字單行比對（複製紅包密語 YYRE6DMA、密語：YYRE6DMA 等）
+    2. 空間關聯比對（紅包創建成功 UI 卡片：左側「複製紅包密語」，同行右側或正下方為密語代碼）
+    3. 全文組合比對
+    回傳 set of passphrases（大寫）。
+    """
+    import re
+    passphrases = set()
+    if not items:
+        return passphrases
+
+    formatted = []
+    for it in items:
+        if isinstance(it, str):
+            formatted.append({'text': it, 'x': 0.0, 'y': 0.0, 'w': 0.0, 'h': 0.0})
+        elif isinstance(it, dict):
+            formatted.append(it)
+
+    single_line_patterns = [
+        r'(?:複製|复制)?(?:紅包|红包)?(?:密[語语碼码]|口.*密[語语碼码])[\s:：【\[\(\"\'「『是為为]*([A-Za-z0-9]{6,12})',
+        r'密[語语碼码][\s:：【\[\(\"\'「『是為为]*([A-Za-z0-9]{6,12})',
+    ]
+
+    # 1. 單行逐一比對
+    for it in formatted:
+        t = it['text'].strip()
+        for p in single_line_patterns:
+            for m in re.finditer(p, t, re.IGNORECASE):
+                code = m.group(1).strip().upper()
+                if len(code) >= 6 and code.lower() not in ['button', 'cancel', 'submit', 'delete', 'update']:
+                    passphrases.add(code)
+
+    # 2. 空間關聯比對（針對卡片 UI：標籤在左，密語在同行右側或正下方）
+    label_items = [
+        it for it in formatted
+        if re.search(r'密[語语碼码]', it['text'])
+    ]
+    if not label_items:
+        label_items = [
+            it for it in formatted
+            if re.search(r'(?:紅包|红包)', it['text'])
+        ]
+
+    for lbl in label_items:
+        lbl_y = lbl['y']
+        lbl_x = lbl['x']
+        lbl_h = max(lbl['h'], 0.015)
+
+        for candidate in formatted:
+            c_text = candidate['text'].strip()
+            if not re.match(r'^[A-Za-z0-9]{6,12}$', c_text):
+                continue
+            if c_text.lower() in ['button', 'cancel', 'submit', 'delete', 'update']:
+                continue
+
+            # 同一行且在右側
+            if abs(lbl_y - candidate['y']) <= lbl_h * 1.5:
+                if candidate['x'] >= lbl_x:
+                    passphrases.add(c_text.upper())
+
+            # 在標籤正下方
+            elif 0 < (lbl_y - candidate['y']) <= lbl_h * 2.5:
+                if abs(lbl_x - candidate['x']) < 0.2:
+                    passphrases.add(c_text.upper())
+
+    # 3. 全文拼接比對
+    combined = ' '.join([it['text'] for it in formatted])
+    for p in single_line_patterns:
+        for m in re.finditer(p, combined, re.IGNORECASE):
+            code = m.group(1).strip().upper()
+            if len(code) >= 6 and code.lower() not in ['button', 'cancel', 'submit', 'delete', 'update']:
+                passphrases.add(code)
+
+    return passphrases
+
+
 def detect_text_links(frame):
-    """用 Vision OCR 偵測 LINE 視窗截圖中的 Pionex 紅包文字連結，回傳 URL 列表。
+    """用 Vision OCR 偵測 LINE 視窗截圖中的 Pionex 紅包文字連結與密語卡片，回傳 URL 列表。
     直接重用已截取的畫面（numpy BGR），避免重複截圖。"""
     if not _VISION_AVAILABLE or frame is None:
         return []
@@ -479,8 +557,9 @@ def detect_text_links(frame):
         png_data = Foundation.NSData.dataWithBytes_length_(png_buf.tobytes(), len(png_buf))
 
         request = VNRecognizeTextRequest.alloc().init()
-        request.setRecognitionLevel_(1)
-        request.setRecognitionLanguages_(['en', 'zh-Hant'])
+        request.setRecognitionLevel_(0)  # 0 = Accurate，精準辨識中英文字
+        request.setUsesLanguageCorrection_(False)
+        request.setRecognitionLanguages_(['zh-Hant', 'zh-Hans', 'en-US'])
         handler = VNImageRequestHandler.alloc().initWithData_options_(png_data, None)
         success = handler.performRequests_error_([request], None)
         if not success:
@@ -489,27 +568,46 @@ def detect_text_links(frame):
         if not results:
             return []
 
-        found_urls = []
-        raw_texts = [obs.topCandidates_(1)[0].string() for obs in results]
+        obs_items = []
+        raw_texts = []
+        for obs in results:
+            candidates = obs.topCandidates_(1)
+            if candidates:
+                txt = candidates[0].string()
+                bb = obs.boundingBox()
+                obs_items.append({
+                    "text": txt,
+                    "x": bb.origin.x,
+                    "y": bb.origin.y,
+                    "w": bb.size.width,
+                    "h": bb.size.height,
+                })
+                raw_texts.append(txt)
 
         found_urls = []
-        raw_texts = [obs.topCandidates_(1)[0].string() for obs in results]
 
-        # 1. 嘗試組合所有 OCR 文字進行強效模糊修復（針對 Vision OCR 將長網址拆碎或錯認空格的情況）
+        # 1. 偵測並提取紅包密語（支援新版卡片截圖樣式與文字密語）
+        passphrases = extract_pionex_passphrases(obs_items)
+        for code in passphrases:
+            passphrase_url = f"https://link.pionex.com/?url=https%3A%2F%2Fwww.pionex.com%2Fzh-TW%2Fred-packet&page=RedPacket&redPacketToken={code}"
+            logger.info(f"   🔑 OCR 偵測到紅包密語: 「{code}」 -> {passphrase_url}")
+            found_urls.append(passphrase_url)
+
+        # 2. 嘗試組合所有 OCR 文字進行強效模糊修復提取完整或重組 Pionex URL
         url = extract_pionex_url(raw_texts)
         if url:
             logger.info(f"   🔗 OCR 偵測到連結: {url}")
             found_urls.append(url)
-            return found_urls
+            return list(dict.fromkeys(found_urls))
 
-        # 2. 備用：單行逐一檢測
+        # 3. 備用：單行逐一檢測
         for text in raw_texts:
             url = extract_pionex_url([text])
             if url:
                 logger.info(f"   🔗 OCR 偵測到連結 (單行): {url}")
                 found_urls.append(url)
 
-        return found_urls
+        return list(dict.fromkeys(found_urls))
     except Exception as e:
         logger.debug(f"OCR 例外: {e}")
         return []
@@ -1727,49 +1825,72 @@ def click_via_javascript(browser_name, button_type, target_url=""):
     button_type: 'claim' 或 'open'
     target_url: 紅包 URL，用來定位正確分頁（多個 Safari 視窗/分頁時避免點錯）
     注意：Safari 需在「開發者」選單啟用「允許來自 Apple 事件的 JavaScript」"""
+    import re as _re
+    _m = _re.search(r'redPacketToken=([A-Za-z0-9]+)', target_url, _re.IGNORECASE)
+    token = _m.group(1) if _m else ""
+
     if button_type == "claim":
-        js_code = """
-        (() => {
-            let tokenStr = localStorage.getItem('key_account_token');
-            let hasValidToken = false;
-            if (tokenStr) {
-                try {
-                    let parsed = JSON.parse(tokenStr);
-                    if (parsed && ((parsed.access && parsed.access.token) || (parsed.refresh && parsed.refresh.token))) {
-                        hasValidToken = true;
-                    }
-                } catch(e) {}
-            }
-            let url = window.location.href;
-            let isAuthPage = url.includes('/sign') || url.includes('/login') || url.includes('/register');
-            if (isAuthPage && !hasValidToken) {
-                return 'login_required';
-            }
+        js_code = f"""
+        (() => {{
+            try {{
+                let tokenStr = localStorage.getItem('key_account_token');
+                let hasValidToken = false;
+                if (tokenStr) {{
+                    try {{
+                        let parsed = JSON.parse(tokenStr);
+                        if (parsed && ((parsed.access && parsed.access.token) || (parsed.refresh && parsed.refresh.token))) {{
+                            hasValidToken = true;
+                        }}
+                    }} catch(e) {{}}
+                }}
+                let url = window.location.href;
+                let isAuthPage = url.includes('/sign') || url.includes('/login') || url.includes('/register');
+                if (isAuthPage && !hasValidToken) {{
+                    return 'login_required';
+                }}
 
-            let allEls = Array.from(document.querySelectorAll('*'));
-            let isFinished = allEls.some(e => {
-                let t = (e.innerText || '').trim();
-                return t.includes('紅包已經領完') || t.includes('下次請早') || t.includes('已被搶光') || t.includes('紅包已搶光');
-            });
-            if (isFinished) return 'already_finished';
+                let allEls = Array.from(document.querySelectorAll('*'));
+                let isFinished = allEls.some(e => {{
+                    let t = (e.innerText || '').trim();
+                    return t.includes('紅包已經領完') || t.includes('下次請早') || t.includes('已被搶光') || t.includes('被搶光') || t.includes('手慢了') || t.includes('紅包已搶光') || t.includes('紅包已領完') || t.includes('密語無效') || t.includes('紅包不存在');
+                }});
+                if (isFinished) return 'already_finished';
 
-            let hasOpenBtn = allEls.some(e => (e.innerText || '').trim() === '開' && e.children.length === 0);
-            if (hasOpenBtn) return 'already_popup';
+                let hasOpenBtn = allEls.some(e => (e.innerText || '').trim() === '開' && e.children.length === 0);
+                if (hasOpenBtn) return 'already_popup';
 
-            let btns = Array.from(document.querySelectorAll('button, div[class*="btn"], div[class*="button"], a, span, p'));
-            let claimBtn = btns.find(b => {
-                let t = (b.innerText || b.textContent || '').trim();
-                return (t.includes('立即') && (t.includes('領取') || t.includes('紅包'))) || t === '立即領取' || t === '領取紅包';
-            });
-            if (claimBtn) {
-                claimBtn.click();
-                claimBtn.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true}));
-                claimBtn.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true}));
-                claimBtn.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
-                return 'clicked';
-            }
-            return 'not_found';
-        })()
+                let passInput = document.querySelector('input[placeholder*="密語"], input[placeholder*="密语"], input[placeholder*="輸入密語"], input[placeholder*="输入密语"]');
+                if (passInput) {{
+                    let targetToken = "{token}";
+                    if ((!passInput.value || passInput.value.trim() === '') && targetToken) {{
+                        try {{
+                            let nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+                            nativeSetter.call(passInput, targetToken);
+                        }} catch(e) {{
+                            passInput.value = targetToken;
+                        }}
+                        passInput.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        passInput.dispatchEvent(new Event('change', {{bubbles: true}}));
+                    }}
+                }}
+
+                let btns = Array.from(document.querySelectorAll('button, div[class*="btn"], div[class*="button"], a, span, p'));
+                let claimBtn = btns.find(b => {{
+                    let t = (b.innerText || b.textContent || '').trim();
+                    return (t.includes('立即') && (t.includes('領取') || t.includes('紅包'))) || t === '立即領取' || t === '領取紅包' || t.startsWith('立即領取');
+                }});
+                if (claimBtn) {{
+                    claimBtn.click();
+                    claimBtn.dispatchEvent(new MouseEvent('mousedown', {{bubbles: true, cancelable: true}}));
+                    claimBtn.dispatchEvent(new MouseEvent('mouseup', {{bubbles: true, cancelable: true}}));
+                    claimBtn.dispatchEvent(new MouseEvent('click', {{bubbles: true, cancelable: true}}));
+                    return 'clicked';
+                }}
+                return 'not_found';
+            }} catch(err) {{
+                return 'err: ' + err.toString();
+            }}
+        }})()
         """
     else:  # button_type == "open"
         js_code = """
@@ -1778,7 +1899,7 @@ def click_via_javascript(browser_name, button_type, target_url=""):
 
             let isFinished = allEls.some(e => {
                 let t = (e.innerText || '').trim();
-                return t.includes('紅包已經領完') || t.includes('下次請早') || t.includes('已被搶光') || t.includes('紅包已搶光');
+                return t.includes('紅包已經領完') || t.includes('下次請早') || t.includes('已被搶光') || t.includes('被搶光') || t.includes('手慢了') || t.includes('紅包已搶光') || t.includes('紅包已領完') || t.includes('密語無效') || t.includes('紅包不存在');
             });
             if (isFinished) return 'already_finished';
 
@@ -1786,7 +1907,7 @@ def click_via_javascript(browser_name, button_type, target_url=""):
             if (modalEls.length === 0) modalEls = allEls;
             let hasWon = modalEls.some(e => {
                 let t = (e.innerText || '').trim();
-                return t.includes('恭喜獲得') || t.includes('領取成功');
+                return t.includes('恭喜獲得') || t.includes('領取成功') || t.includes('已領取');
             });
             if (hasWon) return 'has_won';
 
@@ -1820,11 +1941,6 @@ def click_via_javascript(browser_name, button_type, target_url=""):
         """
 
     js_escaped = js_code.replace('\\', '\\\\').replace('"', '\\"').replace('\n', ' ')
-
-    # 從 URL 抓 redPacketToken，用來在多分頁中定位正確的紅包分頁
-    import re as _re
-    _m = _re.search(r'redPacketToken=([A-Za-z0-9]+)', target_url, _re.IGNORECASE)
-    token = _m.group(1) if _m else ""
 
     if "safari" in browser_name.lower():
         if token:
