@@ -676,29 +676,39 @@ def extract_pionex_url(ocr_texts):
 
 
 def dismiss_system_dialogs():
-    """自動關閉系統錯誤對話框（如無法連接 SeaniPad）"""
+    """自動關閉系統錯誤對話框（如無法連接 SeaniPad）與授權對話框（如「允許略過系統私密視窗選擇器」）"""
     try:
         script = '''
         tell application "System Events"
-            tell process "UserNotificationCenter"
-                set wins to every window
-                repeat with w in wins
-                    repeat with b in (every button of w)
-                        if name of b is "好" or name of b is "OK" then
-                            click b
-                            return "dismissed"
-                        end if
-                    end repeat
-                end repeat
-            end tell
+            repeat with pName in {"UserNotificationCenter", "CoreServicesUIAgent", "SecurityAgent"}
+                if exists (process pName) then
+                    tell process pName
+                        repeat with w in every window
+                            repeat with b in (every button of w)
+                                set bName to (name of b)
+                                if bName is "允許" or bName is "Allow" then
+                                    click b
+                                    return "allowed"
+                                else if bName is "好" or bName is "OK" then
+                                    click b
+                                    return "dismissed"
+                                end if
+                            end repeat
+                        end repeat
+                    end tell
+                end if
+            end repeat
+            return "not_found"
         end tell
-        return "not found"
         '''
         result = subprocess.run(
             ['osascript', '-e', script],
             capture_output=True, text=True, timeout=5
         )
-        if "dismissed" in result.stdout:
+        out = result.stdout.strip()
+        if "allowed" in out:
+            logger.info("🛡️  已自動點擊「允許」畫面錄製/私密視窗選擇器授權")
+        elif "dismissed" in out:
             logger.info("🔕 已自動關閉系統錯誤對話框")
     except Exception:
         pass
@@ -2247,7 +2257,8 @@ def start_monitor():
     start_time = time.monotonic()
     last_status_time = start_time
     last_refresh_time = start_time - args.refresh_interval  # 啟動時立即刷新一次
-    last_dismiss_time = start_time
+    last_dismiss_time = start_time - 5  # 啟動時立即檢查一次
+    dismiss_system_dialogs()
     last_heartbeat_time = start_time  # 記錄上次發送心跳時間
     save_debug_next = True  # 第一次儲存調試影像
     consecutive_failures = 0  # 連續失敗次數
@@ -2324,8 +2335,8 @@ def start_monitor():
                         activate_line_for_refresh()
                         last_refresh_time = time.monotonic()
 
-                # 每 5 秒檢查一次系統錯誤對話框
-                if current_time - last_dismiss_time >= 5 and not _claiming_in_progress:
+                # 每 2 秒檢查一次系統錯誤對話框與授權對話框
+                if current_time - last_dismiss_time >= 2 and not _claiming_in_progress:
                     dismiss_system_dialogs()
                     last_dismiss_time = current_time
 
