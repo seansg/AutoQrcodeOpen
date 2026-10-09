@@ -2291,9 +2291,6 @@ def click_via_javascript(browser_name, button_type, target_url=""):
                 }});
                 if (claimBtn) {{
                     claimBtn.click();
-                    claimBtn.dispatchEvent(new MouseEvent('mousedown', {{bubbles: true, cancelable: true}}));
-                    claimBtn.dispatchEvent(new MouseEvent('mouseup', {{bubbles: true, cancelable: true}}));
-                    claimBtn.dispatchEvent(new MouseEvent('click', {{bubbles: true, cancelable: true}}));
                     return 'clicked';
                 }}
                 return 'not_found';
@@ -2340,10 +2337,6 @@ def click_via_javascript(browser_name, button_type, target_url=""):
 
             if (kaiBtn) {
                 kaiBtn.click();
-                kaiBtn.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true}));
-                kaiBtn.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true}));
-                kaiBtn.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
-                if (kaiBtn.parentElement) kaiBtn.parentElement.click();
                 return 'clicked_open';
             }
             return 'not_found';
@@ -2474,26 +2467,30 @@ def save_debug_screenshot(screenshot, label, template_path=None, match_pos=None)
         logger.debug(f"儲存除錯截圖失敗: {e}")
 
 
+_claim_lock = threading.Lock()
+
+
 def auto_click_pionex_buttons(target_url=""):
-    """開啟瀏覽器後自動點擊「立即領取紅包」和「開」按鈕"""
+    """開啟瀏覽器後自動點擊「立即領取紅包」和「開」按鈕（加鎖避免多執行緒並發點擊）"""
     global _claiming_in_progress, _last_claim_start_time
-    _claiming_in_progress = True
-    _last_claim_start_time = time.monotonic()
-    try:
-        _do_auto_click(target_url)
-    finally:
-        _claiming_in_progress = False
+    with _claim_lock:
+        _claiming_in_progress = True
+        _last_claim_start_time = time.monotonic()
+        try:
+            _do_auto_click(target_url)
+        finally:
+            _claiming_in_progress = False
 
 
 def _do_auto_click(target_url=""):
-    """實際執行極速自動點擊邏輯（JavaScript 優先毫秒級輪詢，超時才備援模板）"""
-    logger.info("⏳ 開始執行極速自動領取流程...")
-    time.sleep(0.4)  # 縮短頁面加載初期待命至 0.4s
+    """實際執行自動點擊邏輯（配合適當等待時間，避免觸發 Pionex 點擊過快限制）"""
+    logger.info("⏳ 開始執行紅包自動領取流程...")
+    time.sleep(1.0)  # 等待瀏覽器分頁與前端應用加載完畢
 
     # 第一階段：點擊「立即領取紅包」或直接檢測是否已有「開」按鈕
     claimed = False
     already_opened = False
-    for attempt in range(12):  # 每 0.25 秒輪詢一次
+    for attempt in range(10):  # 每 0.5 秒輪詢一次
         js_claim_res = click_via_javascript("Safari", "claim", target_url)
         if js_claim_res == "login_required":
             logger.error("❌ 偵測到 Pionex 尚未登入或 14 天 Session 已過期（已跳轉至登入頁面）！")
@@ -2532,7 +2529,7 @@ def _do_auto_click(target_url=""):
             claimed = True
             already_opened = True
             break
-        time.sleep(0.25)
+        time.sleep(0.5)
 
     if not claimed:
         # JS 找不到按鈕時，最後嘗試模板比對備援
@@ -2558,11 +2555,11 @@ def _do_auto_click(target_url=""):
         logger.warning("⚠️  未找到「立即領取紅包」按鈕，停止自動領取")
         return
 
-    # 第二階段：點擊「開」按鈕
+    # 第二階段：點擊「開」按鈕（加入防刷節奏等待 1.0 秒，避免點擊過快觸發派網防刷限制）
     opened = already_opened
     if not opened:
-        time.sleep(0.2)
-        for attempt in range(15):  # 每 0.2 秒輪詢一次
+        time.sleep(1.0)  # 等待紅包彈窗動畫與後端領取 Session 就緒
+        for attempt in range(12):  # 每 0.5 秒輪詢一次
             res = click_via_javascript("Safari", "open", target_url)
             if res in [True, "clicked", "clicked_open"]:
                 logger.info(f"✅ JavaScript 點擊「開」成功（第 {attempt + 1} 次）")
@@ -2576,11 +2573,11 @@ def _do_auto_click(target_url=""):
                 logger.info("ℹ️ 偵測到紅包已搶光（紅包已經領完，下次請早）")
                 send_line_push_notification(f"ℹ️ 【Pionex 派網】紅包已搶光（紅包已經領完，下次請早）。\n時間: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
                 return
-            time.sleep(0.2)
+            time.sleep(0.5)
 
     # 點擊「開」後的最後二次驗證：檢查是否其實已被搶光
     if opened:
-        time.sleep(0.3)
+        time.sleep(0.8)
         check_fin = click_via_javascript("Safari", "open", target_url)
         if check_fin == "already_finished":
             logger.info("ℹ️ 點擊後確認紅包已搶光（紅包已經領完，下次請早）")
@@ -2592,6 +2589,19 @@ def _do_auto_click(target_url=""):
         return
 
     logger.warning("⚠️  未能完成領取「開」按鈕")
+
+
+def are_tokens_similar(t1, t2):
+    """檢查兩個 Token 是否為 OCR 單一字元誤判（如 B 與 8、0 與 O）之同一紅包代碼"""
+    if not t1 or not t2:
+        return False
+    if t1 == t2:
+        return True
+    if len(t1) == len(t2) == 8:
+        diff = sum(1 for a, b in zip(t1, t2) if a != b)
+        if diff == 1:
+            return True
+    return False
 
 
 def start_monitor():
@@ -2790,9 +2800,11 @@ def start_monitor():
                         import re as _re
                         _token_match = _re.search(r'(?:redPacketToken|bonus_task_id)=([A-Za-z0-9_]+)', url, _re.IGNORECASE)
                         current_token = _token_match.group(1) if _token_match else None
-                        if current_token and current_token in processed_tokens:
-                            processed_urls.add(url)
-                            continue
+                        if current_token:
+                            if current_token in processed_tokens or any(are_tokens_similar(current_token, pt) for pt in processed_tokens):
+                                logger.info(f"🔄 Token {current_token} 已處理或與已處理 Token 相似（去重防刷），跳過重複領取: {url}")
+                                processed_urls.add(url)
+                                continue
 
                         # 檢查是否為大樹熊發送的紅包（6 小時限領規則）
                         is_from_dashuxiong = check_is_dashuxiong_sender(url, current_token)
