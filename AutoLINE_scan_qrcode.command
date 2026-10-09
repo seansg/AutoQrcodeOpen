@@ -507,13 +507,9 @@ def _capture_window_via_screencapture(window_id):
 
 
 def _capture_window_by_id(window_id):
-    """截取指定視窗（直接使用 screencapture CLI，避免 macOS 14+ CGWindowListCreateImage 阻塞）"""
+    """截取指定視窗（直接使用 screencapture CLI，避免 macOS 15+ 略過私密視窗選擇器安全彈窗）"""
     try:
-        # macOS 14+ 下單視窗 CGWindowListCreateImage 經常發生超時阻塞，優先使用 screencapture CLI
-        img = _capture_window_via_screencapture(window_id)
-        if img is not None:
-            return img
-        return _capture_window_by_id_fallback(window_id)
+        return _capture_window_via_screencapture(window_id)
     except Exception as e:
         logger.debug(f"視窗截取失敗 (wid={window_id}): {e}")
         return None
@@ -560,18 +556,29 @@ def get_line_window_image():
         line_windows = []
         for window in window_list:
             owner = window.get("kCGWindowOwnerName", "")
-            if any(name.lower() in owner.lower() for name in SCAN_WINDOW_OWNERS):
-                bounds = window.get("kCGWindowBounds", {})
+            # 精確匹配擁有者名稱，避免如 LineCall、LINE.MediaService 等非聊天服務被誤收錄
+            if not any(owner.lower() == target.lower() for target in SCAN_WINDOW_OWNERS):
+                continue
+            # 排除非螢幕上、已最小化或隱藏之視窗
+            if not window.get("kCGWindowIsOnscreen", False):
+                continue
+            # 排除非標準視窗層（如選單、懸浮圖示）
+            if window.get("kCGWindowLayer", 0) != 0:
+                continue
+
+            bounds = window.get("kCGWindowBounds", {})
+            w_px = int(bounds.get("Width", 0))
+            h_px = int(bounds.get("Height", 0))
+            # 掃描所有有效聊天視窗（包含 LINE 主視窗、所有群組與個別聊天室，門檻放寬至 200px 確保不漏任何縮小視窗）
+            if w_px >= 200 and h_px >= 200:
                 win_name = window.get("kCGWindowName", "").strip()
-                # 掃描所有有效聊天視窗（包含 LINE 主視窗、所有群組與個別聊天室，門檻放寬至 200px 確保不漏任何縮小視窗）
-                if bounds.get("Width", 0) >= 200 and bounds.get("Height", 0) >= 200:
-                    display_name = f"{owner}: {win_name}" if win_name else f"{owner} 主視窗"
-                    line_windows.append({
-                        "window_id": window.get("kCGWindowNumber", 0),
-                        "name": display_name,
-                        "owner": owner,
-                        "bounds": bounds,
-                    })
+                display_name = f"{owner}: {win_name}" if win_name else f"{owner} 主視窗"
+                line_windows.append({
+                    "window_id": window.get("kCGWindowNumber", 0),
+                    "name": display_name,
+                    "owner": owner,
+                    "bounds": bounds,
+                })
 
         if not line_windows:
             return None
@@ -1041,25 +1048,30 @@ def dismiss_system_dialogs():
     try:
         script = '''
         tell application "System Events"
+            set dismissedCount to 0
             repeat with pName in {"UserNotificationCenter", "CoreServicesUIAgent", "SecurityAgent"}
                 if exists (process pName) then
                     tell process pName
-                        repeat with w in every window
-                            repeat with b in (every button of w)
-                                set bName to (name of b)
-                                if bName is "允許" or bName is "Allow" then
-                                    click b
-                                    return "allowed"
-                                else if bName is "好" or bName is "OK" then
-                                    click b
-                                    return "dismissed"
-                                end if
-                            end repeat
+                        repeat with w in (every window)
+                            try
+                                repeat with b in (every button of w)
+                                    set bName to (name of b)
+                                    if bName is "允許" or bName is "Allow" then
+                                        click b
+                                        set dismissedCount to dismissedCount + 1
+                                        exit repeat
+                                    else if bName is "好" or bName is "OK" then
+                                        click b
+                                        set dismissedCount to dismissedCount + 1
+                                        exit repeat
+                                    end if
+                                end repeat
+                            end try
                         end repeat
                     end tell
                 end if
             end repeat
-            return "not_found"
+            return dismissedCount
         end tell
         '''
         result = subprocess.run(
@@ -1067,10 +1079,8 @@ def dismiss_system_dialogs():
             capture_output=True, text=True, timeout=5
         )
         out = result.stdout.strip()
-        if "allowed" in out:
-            logger.info("🛡️  已自動點擊「允許」畫面錄製/私密視窗選擇器授權")
-        elif "dismissed" in out:
-            logger.info("🔕 已自動關閉系統錯誤對話框")
+        if out and out.isdigit() and int(out) > 0:
+            logger.info(f"🛡️  已自動處理並關閉 {out} 個系統彈窗/授權對話框")
     except Exception:
         pass
 
@@ -2178,8 +2188,14 @@ def get_browser_window_screenshot(target_url=None):
 
 def get_display_scale_factor():
     """偵測顯示器縮放比例（一般螢幕=1，Retina=2）"""
-    _, scale = _take_fullscreen()
-    return scale
+    try:
+        from AppKit import NSScreen
+        main_scr = NSScreen.mainScreen()
+        if main_scr:
+            return float(main_scr.backingScaleFactor())
+    except Exception:
+        pass
+    return 2.0
 
 
 def find_template_multiscale(screenshot, template_path, threshold=0.65, scales=None):
