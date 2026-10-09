@@ -705,14 +705,14 @@ def extract_pionex_cards_in_frame(frame):
                 continue
             x, y, w, h = cv2.boundingRect(c)
             aspect = h / float(w)
-            if not (1.1 <= aspect <= 3.5 and w >= 80 and h >= 140):
+            if not (0.65 <= aspect <= 3.5 and w >= 80 and h >= 100):
                 continue
 
             card = frame[y:y+h, x:x+w]
             card_tokens = set()
 
-            # 策略 A: 針對標準橘色卡片全幅直接截取密語行 (73% ~ 87%)
-            row = card[int(0.73 * h):int(0.87 * h), :]
+            # 策略 A: 針對標準橘色卡片全幅直接截取密語行 (70% ~ 88%)
+            row = card[int(0.70 * h):int(0.88 * h), :]
             if row.shape[0] >= 10 and row.shape[1] >= 20:
                 row_up = cv2.resize(row, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
                 gray = cv2.cvtColor(row_up, cv2.COLOR_BGR2GRAY)
@@ -810,17 +810,12 @@ def extract_pionex_passphrases(items):
     # 2. 空間關聯比對（針對卡片 UI：標籤在左，密語在同行右側或正下方）
     label_items = [
         it for it in formatted
-        if re.search(r'密[語语碼码]', it['text'])
+        if re.search(r'(?:密[語语碼码]|紅包|红包|分享連結|生成分享圖)', it['text'])
     ]
     if not label_items:
         label_items = [
             it for it in formatted
             if re.search(r'(?:[複製复制臺欄機製][製絮智]?|[口凸])\s*(?:紅包|红包|[紅財][包位怡]?)?\s*(?:密[語语碼码]|[曲密][語話誌間]?)', it['text'])
-        ]
-    if not label_items:
-        label_items = [
-            it for it in formatted
-            if re.search(r'(?:紅包|红包)', it['text'])
         ]
 
     for lbl in label_items:
@@ -837,12 +832,12 @@ def extract_pionex_passphrases(items):
 
             # 同一行且在右側
             if abs(lbl_y - candidate['y']) <= lbl_h * 1.5:
-                if candidate['x'] >= lbl_x:
+                if candidate['x'] >= lbl_x - 0.05:
                     passphrases.add(c_text.upper())
 
-            # 在標籤正下方
-            elif 0 < (lbl_y - candidate['y']) <= lbl_h * 2.5:
-                if abs(lbl_x - candidate['x']) < 0.2:
+            # 在標籤下方合理範圍內（同卡片區域內，垂直距離 <= 0.22，水平距離 <= 0.40）
+            elif 0 < (lbl_y - candidate['y']) <= 0.22:
+                if abs(lbl_x - candidate['x']) < 0.40:
                     passphrases.add(c_text.upper())
 
     # 3. 全文拼接比對
