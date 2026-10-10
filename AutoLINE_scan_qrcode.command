@@ -280,6 +280,7 @@ else:
 # 追蹤偵測到的 URL 與 Token 是否由大樹熊發送
 _url_sender_is_dashuxiong = {}
 _token_sender_is_dashuxiong = {}
+_last_dashuxiong_cooldown_push_time = 0
 
 
 def mark_dashuxiong_sender(url_or_token):
@@ -691,7 +692,7 @@ def extract_pionex_cards_in_frame(frame):
     """從影像中偵測 Pionex 紅包創建卡片（橘色主體 + 白色卡片），並以增強 OCR 提取 8 字元密語代碼。
     回傳 set of tokens（如 {'DFU2N2KV', 'YYRE6DMA'}）。
     """
-    tokens = set()
+    tokens = []
     if not _VISION_AVAILABLE or frame is None or frame.shape[0] < 100 or frame.shape[1] < 100:
         return tokens
 
@@ -805,42 +806,84 @@ def extract_pionex_cards_in_frame(frame):
                     if cand.lower() not in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'pionex']:
                         card_tokens.add(cand)
 
-            # OCR 字母容錯：針對低解析度常誤讀的字元（如 I 與 U 互換、8 與 B 等）
-            fuzzy_tokens = set()
-            for tok in card_tokens:
-                if len(tok) == 8:
-                    if 'I' in tok:
-                        fuzzy_tokens.add(tok.replace('I', 'U'))
-                    if 'U' in tok:
-                        fuzzy_tokens.add(tok.replace('U', 'I'))
-            card_tokens.update(fuzzy_tokens)
+            def _score_pionex_token(t):
+                if len(t) != 8 or not re.match(r'^[A-Z0-9]{8}$', t):
+                    return -100
+                score = 50
+                has_digit = bool(re.search(r'\d', t))
+                has_alpha = bool(re.search(r'[A-Z]', t))
+                if has_digit and has_alpha:
+                    score += 40
+                elif has_digit:
+                    score += 20
+                # 依字元特徵加分：第 6 碼常將 2 誤讀為 Z 或 I
+                if len(t) >= 6 and t[5] == '2':
+                    score += 15
+                # 第 2 碼常將 J 誤讀為 I
+                if len(t) >= 2 and t[1] == 'J':
+                    score += 15
+                # 扣除容易被無中生有誤讀的 I、O
+                score -= t.count('I') * 10
+                score -= t.count('O') * 5
+                return score
 
-            # 優先保留 8 字元標準長度密語
-            has_8 = {t for t in card_tokens if len(t) == 8}
-            if has_8:
-                card_tokens = has_8
+            def _expand_and_rank_tokens(raw_tokens):
+                all_cands = set(raw_tokens)
+                for tok in list(raw_tokens):
+                    if len(tok) != 8:
+                        continue
+                    chars = list(tok)
+
+                    # 第 2 碼 (index 1) 易混淆字元展開：I / J / U
+                    p1_opts = [chars[1]]
+                    if chars[1] in ('I', 'J', 'U'):
+                        p1_opts = ['J', 'U', 'I']
+
+                    # 第 6 碼 (index 5) 易混淆字元展開：Z / 2 / I
+                    p5_opts = [chars[5]]
+                    if chars[5] in ('Z', '2', 'I'):
+                        p5_opts = ['2', 'Z']
+
+                    for c1 in p1_opts:
+                        for c5 in p5_opts:
+                            cand = chars[0] + c1 + ''.join(chars[2:5]) + c5 + ''.join(chars[6:])
+                            all_cands.add(cand)
+
+                    # 全域字元替換
+                    for a, b in [('Z', '2'), ('2', 'Z'), ('I', 'U'), ('U', 'I'), ('O', '0'), ('0', 'O'), ('8', 'B'), ('B', '8')]:
+                        if a in tok:
+                            all_cands.add(tok.replace(a, b))
+
+                # 過濾合法 8 碼英數並依可信度評分排序
+                valid = [t for t in all_cands if len(t) == 8 and re.match(r'^[A-Z0-9]{8}$', t)]
+                return sorted(valid, key=_score_pionex_token, reverse=True)
+
+            # 展開並評分所有候選密語
+            ranked_card_tokens = _expand_and_rank_tokens(card_tokens)
+            # 優先保留前 2 名高分候選密語，避免過多候選導致分頁與通知轟炸
+            selected_tokens = ranked_card_tokens[:2] if ranked_card_tokens else list(card_tokens)
 
             # 檢查此卡片是否由大樹熊發送（即使改名，依金光大樹頭像特徵識別）
             is_dsx, dsx_score, dsx_reason = is_dashuxiong_sender(frame, (x, y, w, h))
 
             # 驗證此卡片是否確實為派網紅包卡片（防止遊戲王卡、動態貼圖等橘色非紅包梗圖誤判）
-            if card_tokens:
+            if selected_tokens:
                 card_texts = " ".join(card_all_texts)
                 is_pionex_card = bool(re.search(r'(?:紅包|红包|密[語语碼码]|pionex|派[網网]|分享|創建|创建|成功|生成|完成|領取|领取)', card_texts, re.IGNORECASE))
                 if not is_pionex_card and not is_dsx:
-                    logger.debug(f"⚠️ 卡片視覺雖抓到候選代碼 {card_tokens}，但未見紅包相關關鍵字，視為非紅包梗圖/雜訊略過")
-                    card_tokens = set()
+                    logger.debug(f"⚠️ 卡片視覺雖抓到候選代碼 {selected_tokens}，但未見紅包相關關鍵字，視為非紅包梗圖/雜訊略過")
+                    selected_tokens = []
 
-            # 依可信度排序（8 字元、不含容易被誤讀的 I/O 者優先）
-            sorted_card_tokens = sorted(card_tokens, key=lambda t: (t.count('I') + t.count('O'), len(t) != 8))
-            for code in sorted_card_tokens:
+            for code in selected_tokens:
                 passphrase_url = f"https://link.pionex.com/?url=https%3A%2F%2Fwww.pionex.com%2Fzh-TW%2Fred-packet&page=RedPacket&redPacketToken={code}"
                 if is_dsx:
                     mark_dashuxiong_sender(passphrase_url)
                     mark_dashuxiong_sender(code)
                     logger.info(f"   👤 [發送者識別] 卡片「{code}」經頭像特徵確認為「大樹熊」發送 (匹配度: {dsx_score:.2f})")
 
-            tokens.update(sorted_card_tokens)
+            for code in selected_tokens:
+                if code not in tokens:
+                    tokens.append(code)
 
     except Exception as e:
         logger.debug(f"Pionex 卡片視覺辨識例外: {e}")
@@ -2877,8 +2920,8 @@ def start_monitor():
                         
                     save_debug_next = False  # 只儲存第一次的調試影像
 
-                    # 找出新出現且從未處理過的 QR codes / 密語連結
-                    new_urls = set(current_urls.keys()) - processed_urls
+                    # 找出新出現且從未處理過的 QR codes / 密語連結（保留可信度優先順序）
+                    new_urls = [u for u in current_urls if u not in processed_urls]
                     for url in new_urls:
                         source_win = current_urls.get(url, "聊天視窗")
                         # 用 redPacketToken 或 bonus_task_id 去重（同一連結參數順序可能不同）
@@ -2902,24 +2945,31 @@ def start_monitor():
                                     f"⏳ [大樹熊限領規則] 偵測到大樹熊紅包: {url}（來源: 「{source_win}」），"
                                     f"距離上次領取未滿 {DASHUXIONG_COOLDOWN_HOURS:g} 小時 (尚餘 {rem_hours:.1f} 小時 / {rem_min} 分鐘)，跳過領取！"
                                 )
-                                # 發送系統桌面通知
-                                safe_win = str(source_win).replace('"', '')
-                                subprocess.run([
-                                    'osascript', '-e',
-                                    f'display notification "偵測到大樹熊紅包（來源: 「{safe_win}」），冷卻中跳過領取（尚餘 {rem_hours:.1f} 小時 / {rem_min} 分鐘）" with title "大樹熊限領通知"'
-                                ], capture_output=True)
+                                # 避免同一卡片的多個候選網址於 60 秒內重複發送通知造成轟炸
+                                global _last_dashuxiong_cooldown_push_time
+                                now_ts = time.time()
+                                if now_ts - _last_dashuxiong_cooldown_push_time > 60:
+                                    _last_dashuxiong_cooldown_push_time = now_ts
+                                    # 發送系統桌面通知
+                                    safe_win = str(source_win).replace('"', '')
+                                    subprocess.run([
+                                        'osascript', '-e',
+                                        f'display notification "偵測到大樹熊紅包（來源: 「{safe_win}」），冷卻中跳過領取（尚餘 {rem_hours:.1f} 小時 / {rem_min} 分鐘）" with title "大樹熊限領通知"'
+                                    ], capture_output=True)
 
-                                # 發送手機推播訊息（LINE / Telegram）通知使用者
-                                push_msg = (
-                                    f"⏳ 【大樹熊紅包 - 6小時冷卻中跳過】\n\n"
-                                    f"來源視窗: 「{source_win}」\n"
-                                    f"上次領取: {last_iso}\n"
-                                    f"冷卻剩餘: {rem_hours:.1f} 小時 ({rem_min} 分鐘)\n"
-                                    f"紅包代碼: {current_token or '無'}\n"
-                                    f"原始連結: {url}\n\n"
-                                    f"ℹ️ 依規則 6 小時內僅自動領取一次，本次依規則跳過自動領取。"
-                                )
-                                send_push_notification(push_msg)
+                                    # 發送手機推播訊息（LINE / Telegram）通知使用者
+                                    push_msg = (
+                                        f"⏳ 【大樹熊紅包 - 6小時冷卻中跳過】\n\n"
+                                        f"來源視窗: 「{source_win}」\n"
+                                        f"上次領取: {last_iso}\n"
+                                        f"冷卻剩餘: {rem_hours:.1f} 小時 ({rem_min} 分鐘)\n"
+                                        f"紅包代碼: {current_token or '無'}\n"
+                                        f"原始連結: {url}\n\n"
+                                        f"ℹ️ 依規則 6 小時內僅自動領取一次，本次依規則跳過自動領取。"
+                                    )
+                                    send_push_notification(push_msg)
+                                else:
+                                    logger.debug("⏳ 60 秒內已發送過大樹熊冷卻通知，略過重複候選網址之推播")
 
                                 processed_urls.add(url)
                                 if current_token:
