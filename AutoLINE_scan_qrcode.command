@@ -506,13 +506,48 @@ def _capture_window_via_screencapture(window_id):
                 pass
 
 
-def _capture_window_by_id(window_id):
-    """截取指定視窗（直接使用 screencapture CLI，避免 macOS 15+ 略過私密視窗選擇器安全彈窗）"""
+def _capture_rect_via_screencapture(x, y, w, h):
+    """用 macOS screencapture -R 截取螢幕指定矩形區域（完全避開 macOS 15+ 隱私彈窗）"""
+    tmp_path = None
     try:
-        return _capture_window_via_screencapture(window_id)
+        fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="qrmon_rect_")
+        os.close(fd)
+        result = subprocess.run(
+            ["screencapture", "-x", f"-R{x},{y},{w},{h}", tmp_path],
+            capture_output=True, timeout=5,
+        )
+        if result.returncode != 0:
+            return None
+        return cv2.imread(tmp_path)
+    except Exception as e:
+        logger.debug(f"screencapture rect 例外: {e}")
+        return None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _capture_window_by_id(window_id, bounds=None):
+    """截取指定視窗（優先使用 screencapture CLI，若失敗則退回以視窗 bounds 區域截取，完全避開 macOS 15+ 略過私密視窗選擇器安全彈窗）"""
+    try:
+        img = _capture_window_via_screencapture(window_id)
+        if img is not None:
+            return img
+        if bounds:
+            x = int(bounds.get("X", 0))
+            y = int(bounds.get("Y", 0))
+            w = int(bounds.get("Width", 0))
+            h = int(bounds.get("Height", 0))
+            if w > 0 and h > 0:
+                img_rect = _capture_rect_via_screencapture(x, y, w, h)
+                if img_rect is not None:
+                    return img_rect
     except Exception as e:
         logger.debug(f"視窗截取失敗 (wid={window_id}): {e}")
-        return None
+    return None
 
 
 def _capture_window_by_id_fallback(window_id):
@@ -585,7 +620,7 @@ def get_line_window_image():
 
         all_frames = []
         for window_info in line_windows:
-            frame = _capture_window_by_id(window_info["window_id"])
+            frame = _capture_window_by_id(window_info["window_id"], window_info.get("bounds"))
             if frame is not None:
                 all_frames.append((frame, window_info["window_id"], window_info["bounds"], window_info["name"]))
 
@@ -730,48 +765,74 @@ def extract_pionex_cards_in_frame(frame):
                         if cand.lower() not in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'pionex']:
                             card_tokens.add(cand)
 
-            # 策略 B: 若策略 A 未找到 8 字元密語，嘗試定位卡片內的白色資訊子卡片
-            if not any(len(t) == 8 for t in card_tokens):
-                white_mask = cv2.inRange(card, np.array([220, 220, 220]), np.array([255, 255, 255]))
-                w_cnts, _ = cv2.findContours(white_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                for wc in w_cnts:
-                    if cv2.contourArea(wc) > 8000:
-                        wx, wy, ww, wh = cv2.boundingRect(wc)
-                        if ww >= int(0.65 * w) and wh >= int(0.25 * h):
-                            subcard = card[wy:wy+wh, wx:wx+ww]
-                            sub_row = subcard[int(0.68 * wh):int(0.86 * wh), :]
-                            sub_up = cv2.resize(sub_row, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
-                            sub_gray = cv2.cvtColor(sub_up, cv2.COLOR_BGR2GRAY)
-                            sub_norm = cv2.normalize(sub_gray, None, 0, 255, cv2.NORM_MINMAX)
-                            for txt in _ocr_strip(sub_norm):
-                                for m in re.finditer(r'\b([A-Za-z0-9]{6,12})\b', txt):
-                                    cand = m.group(1).upper()
-                                    if cand.lower() not in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'pionex']:
-                                        card_tokens.add(cand)
-                            break
+            # 策略 B: 嘗試定位卡片內的白色資訊子卡片
+            white_mask = cv2.inRange(card, np.array([220, 220, 220]), np.array([255, 255, 255]))
+            w_cnts, _ = cv2.findContours(white_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for wc in w_cnts:
+                if cv2.contourArea(wc) > 8000:
+                    wx, wy, ww, wh = cv2.boundingRect(wc)
+                    if ww >= int(0.65 * w) and wh >= int(0.25 * h):
+                        subcard = card[wy:wy+wh, wx:wx+ww]
+                        sub_row = subcard[int(0.68 * wh):int(0.86 * wh), :]
+                        sub_up = cv2.resize(sub_row, (0, 0), fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+                        sub_gray = cv2.cvtColor(sub_up, cv2.COLOR_BGR2GRAY)
+                        sub_norm = cv2.normalize(sub_gray, None, 0, 255, cv2.NORM_MINMAX)
+                        for txt in _ocr_strip(sub_norm):
+                            for m in re.finditer(r'\b([A-Za-z0-9]{6,12})\b', txt):
+                                cand = m.group(1).upper()
+                                if cand.lower() not in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'pionex']:
+                                    card_tokens.add(cand)
+                        for txt in _ocr_strip(subcard):
+                            for m in re.finditer(r'\b([A-Za-z0-9]{6,12})\b', txt):
+                                cand = m.group(1).upper()
+                                if cand.lower() not in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'pionex']:
+                                    card_tokens.add(cand)
+                        break
+
+            # 策略 C: 全卡片 OCR 文字提取 8 字元代碼
+            card_all_texts = _ocr_full_card(card)
+            for txt in card_all_texts:
+                for m in re.finditer(r'\b([A-Za-z0-9]{6,12})\b', txt):
+                    cand = m.group(1).upper()
+                    if cand.lower() not in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'pionex']:
+                        card_tokens.add(cand)
+
+            # OCR 字母容錯：針對低解析度常誤讀的字元（如 I 與 U 互換、8 與 B 等）
+            fuzzy_tokens = set()
+            for tok in card_tokens:
+                if len(tok) == 8:
+                    if 'I' in tok:
+                        fuzzy_tokens.add(tok.replace('I', 'U'))
+                    if 'U' in tok:
+                        fuzzy_tokens.add(tok.replace('U', 'I'))
+            card_tokens.update(fuzzy_tokens)
 
             # 優先保留 8 字元標準長度密語
             has_8 = {t for t in card_tokens if len(t) == 8}
             if has_8:
                 card_tokens = has_8
 
+            # 檢查此卡片是否由大樹熊發送（即使改名，依金光大樹頭像特徵識別）
+            is_dsx, dsx_score, dsx_reason = is_dashuxiong_sender(frame, (x, y, w, h))
+
             # 驗證此卡片是否確實為派網紅包卡片（防止遊戲王卡、動態貼圖等橘色非紅包梗圖誤判）
             if card_tokens:
-                card_texts = " ".join(_ocr_full_card(card))
-                if not re.search(r'(?:紅包|红包|密[語语碼码]|pionex|派[網网])', card_texts, re.IGNORECASE):
+                card_texts = " ".join(card_all_texts)
+                is_pionex_card = bool(re.search(r'(?:紅包|红包|密[語语碼码]|pionex|派[網网]|分享|創建|创建|成功|生成|完成|領取|领取)', card_texts, re.IGNORECASE))
+                if not is_pionex_card and not is_dsx:
                     logger.debug(f"⚠️ 卡片視覺雖抓到候選代碼 {card_tokens}，但未見紅包相關關鍵字，視為非紅包梗圖/雜訊略過")
                     card_tokens = set()
 
-            # 檢查此卡片是否由大樹熊發送（即使改名，依金光大樹頭像特徵識別）
-            is_dsx, dsx_score, dsx_reason = is_dashuxiong_sender(frame, (x, y, w, h))
-            for code in card_tokens:
+            # 依可信度排序（8 字元、不含容易被誤讀的 I/O 者優先）
+            sorted_card_tokens = sorted(card_tokens, key=lambda t: (t.count('I') + t.count('O'), len(t) != 8))
+            for code in sorted_card_tokens:
                 passphrase_url = f"https://link.pionex.com/?url=https%3A%2F%2Fwww.pionex.com%2Fzh-TW%2Fred-packet&page=RedPacket&redPacketToken={code}"
                 if is_dsx:
                     mark_dashuxiong_sender(passphrase_url)
                     mark_dashuxiong_sender(code)
                     logger.info(f"   👤 [發送者識別] 卡片「{code}」經頭像特徵確認為「大樹熊」發送 (匹配度: {dsx_score:.2f})")
 
-            tokens.update(card_tokens)
+            tokens.update(sorted_card_tokens)
 
     except Exception as e:
         logger.debug(f"Pionex 卡片視覺辨識例外: {e}")
@@ -817,7 +878,7 @@ def extract_pionex_passphrases(items):
     # 2. 空間關聯比對（針對卡片 UI：標籤在左，密語在同行右側或正下方）
     label_items = [
         it for it in formatted
-        if re.search(r'(?:密[語语碼码]|紅包|红包|分享連結|生成分享圖)', it['text'])
+        if re.search(r'(?:密[語语碼码]|紅包|红包|分享連結|生成分享圖|分享|生成|創建|创建|成功|丹麥|建基)', it['text'])
     ]
     if not label_items:
         label_items = [
