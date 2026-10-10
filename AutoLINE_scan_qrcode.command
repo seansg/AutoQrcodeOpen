@@ -19,6 +19,8 @@ import threading
 import gc
 import objc
 import re
+import difflib
+import hashlib
 from datetime import datetime
 
 # ────────────────────────────────────────────
@@ -141,6 +143,18 @@ parser.add_argument(
     action="store_false",
     dest="reset_cooldown",
     help="重啟時保留大樹熊 6 小時限領冷卻狀態",
+)
+parser.add_argument(
+    "--felisa-monitor",
+    action="store_true",
+    default=True,
+    help="針對熊熊福利社聊天室監控 Felisa 對話氣泡與圖表，只傳送到 Telegram (預設: 啟用)",
+)
+parser.add_argument(
+    "--no-felisa-monitor",
+    action="store_false",
+    dest="felisa_monitor",
+    help="關閉 Felisa 專屬 Telegram 監控",
 )
 args = parser.parse_args()
 if args.line_token:
@@ -1579,6 +1593,353 @@ def _send_telegram_photo(bot_token, chat_id, caption="", raw_png_bytes=None, ima
     return False
 
 
+# ────────────────────────────────────────────────────────────
+# Felisa 專屬 Telegram 監控模組 (針對「熊熊福利社」聊天室對話氣泡與圖表)
+# ────────────────────────────────────────────────────────────
+FELISA_PROCESSED_MESSAGES_FILE = os.path.join(logs_dir, "felisa_processed_messages.json")
+FELISA_PROCESSED_IMAGES_FILE = os.path.join(logs_dir, "felisa_processed_images.json")
+_FELISA_PROCESSED_MESSAGES = []
+_FELISA_PROCESSED_IMAGES = set()
+
+
+def _load_felisa_state():
+    """載入已推播過的 Felisa 訊息與圖表 Hash，避免重啟或刷新時重複推播"""
+    global _FELISA_PROCESSED_MESSAGES, _FELISA_PROCESSED_IMAGES
+    if os.path.exists(FELISA_PROCESSED_MESSAGES_FILE):
+        try:
+            with open(FELISA_PROCESSED_MESSAGES_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    _FELISA_PROCESSED_MESSAGES = data
+        except Exception as e:
+            logger.debug(f"載入 Felisa 訊息紀錄失敗: {e}")
+    else:
+        # 相容歷史紀錄檔案
+        legacy_file = os.path.join(logs_dir, "processed_user_messages.json")
+        if os.path.exists(legacy_file):
+            try:
+                with open(legacy_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, list):
+                        for item in data:
+                            if len(item) >= 3:
+                                _FELISA_PROCESSED_MESSAGES.append({
+                                    "speaker": item[0],
+                                    "text": item[1],
+                                    "clean": item[2],
+                                    "timestamp": time.time(),
+                                    "time_iso": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                })
+            except Exception:
+                pass
+
+    if os.path.exists(FELISA_PROCESSED_IMAGES_FILE):
+        try:
+            with open(FELISA_PROCESSED_IMAGES_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    _FELISA_PROCESSED_IMAGES = set(data)
+        except Exception as e:
+            logger.debug(f"載入 Felisa 圖片紀錄失敗: {e}")
+
+
+def _save_felisa_state():
+    """保存已推播過的 Felisa 訊息與圖表 Hash (保留最近 200 筆)"""
+    global _FELISA_PROCESSED_MESSAGES, _FELISA_PROCESSED_IMAGES
+    try:
+        if len(_FELISA_PROCESSED_MESSAGES) > 200:
+            _FELISA_PROCESSED_MESSAGES = _FELISA_PROCESSED_MESSAGES[-200:]
+        with open(FELISA_PROCESSED_MESSAGES_FILE, "w", encoding="utf-8") as f:
+            json.dump(_FELISA_PROCESSED_MESSAGES, f, ensure_ascii=False, indent=2)
+
+        img_list = list(_FELISA_PROCESSED_IMAGES)
+        if len(img_list) > 200:
+            img_list = img_list[-200:]
+            _FELISA_PROCESSED_IMAGES = set(img_list)
+        with open(FELISA_PROCESSED_IMAGES_FILE, "w", encoding="utf-8") as f:
+            json.dump(img_list, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.debug(f"保存 Felisa 狀態紀錄失敗: {e}")
+
+
+_load_felisa_state()
+
+
+def is_target_felisa_window(window_name):
+    """檢查是否為目標群組視窗（熊熊福利社）"""
+    w = (window_name or "").lower()
+    return "熊熊" in w or "福利社" in w
+
+
+def is_felisa_sender_name(text):
+    """精準判定 OCR 辨識出的文字是否為目標發言者 Felisa（排除提及 @felisa、引用回覆、公告等）"""
+    t = (text or "").strip().lower()
+    if t.startswith("@") or t.startswith("＠"):
+        return False
+    if any(k in t for k in ["回覆", "引用", "reply", "quote", "以「", "加入", "退出", "記事本", "公告", "置頂"]):
+        return False
+    clean = re.sub(r'[^a-zA-Z0-9\u4e00-\u9fa5]', '', t)
+    return "felisa" in clean or (len(clean) >= 4 and ("felis" in clean or "elisa" in clean))
+
+
+def is_felisa_message_duplicate(text):
+    """檢查對話內容是否已推播過（結合完全比對、去除標點後比對、字串相似度 > 85%）"""
+    clean_text = re.sub(r'以「.*?」加入聊天.*', '', text)
+    clean_text = re.sub(r'儲存！另存新檔！.*', '', clean_text)
+    clean_text = re.sub(r'[^\w\u4e00-\u9fa5]', '', clean_text.lower())
+
+    if not clean_text or len(clean_text) < 1:
+        return True
+
+    for item in _FELISA_PROCESSED_MESSAGES:
+        old_clean = item.get("clean", "")
+        if not old_clean:
+            continue
+        if clean_text == old_clean:
+            return True
+        if len(clean_text) >= 6 and len(old_clean) >= 6:
+            seq = difflib.SequenceMatcher(None, clean_text, old_clean)
+            if seq.ratio() > 0.85:
+                return True
+        if len(clean_text) >= 12 and (clean_text in old_clean or old_clean in clean_text):
+            return True
+
+    return False
+
+
+def record_felisa_message_processed(raw_text):
+    """記錄已成功推播的 Felisa 訊息"""
+    clean_text = re.sub(r'[^\w\u4e00-\u9fa5]', '', raw_text.lower())
+    _FELISA_PROCESSED_MESSAGES.append({
+        "speaker": "felisa",
+        "text": raw_text,
+        "clean": clean_text,
+        "timestamp": time.time(),
+        "time_iso": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    })
+    _save_felisa_state()
+
+
+def send_felisa_telegram_notification(text, raw_png_bytes=None):
+    """將 Felisa 的發言與圖表專門只傳送到 Telegram (嚴格不經 LINE API，不耗費 LINE 配額)"""
+    tg_token, tg_chat_id = get_telegram_config()
+    if not tg_token or not tg_chat_id:
+        logger.warning("⚠️ [Felisa Telegram] 尚未設定 TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID，無法傳送")
+        return False
+
+    if raw_png_bytes:
+        ok = _send_telegram_photo(tg_token, tg_chat_id, caption=text, raw_png_bytes=raw_png_bytes)
+        if ok:
+            logger.info(f"📲 [Felisa Telegram] 圖片/圖表發送成功 (附帶說明: {text[:30]}...)")
+            return True
+        else:
+            logger.warning("📲 [Felisa Telegram] 圖片發送失敗，嘗試純文字發送")
+
+    ok = _send_telegram_text(tg_token, tg_chat_id, text)
+    if ok:
+        logger.info(f"📲 [Felisa Telegram] 文字訊息發送成功: {text[:40]}...")
+        return True
+    else:
+        logger.warning(f"📲 [Felisa Telegram] 文字發送失敗: {text[:40]}...")
+        return False
+
+
+def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利社—交流群"):
+    """
+    針對熊熊福利社聊天室視窗，深度解析 LINE 對話氣泡結構：
+    1. 透過 Vision OCR 精準定位發言者抬頭 Felisa (x <= 0.16，排除引用回覆卡片與 @felisa 內縮行)
+    2. 識別目標發言者底下的所有訊息區塊，精準過濾時間戳記 (下午 7:17)、已讀標記、浮動工具列
+    3. 嚴格依據對話氣泡 (Speech Bubble) 垂直間距與邊界組合多行訊息，並區隔連續發言氣泡
+    4. 若包含走勢圖表/截圖，自動裁切對話框圖片以原始二進制直傳 Telegram
+    5. 嚴格只透過 Telegram Bot 發送，不經過 LINE Messaging API
+    """
+    if not _VISION_AVAILABLE or frame is None:
+        return
+
+    try:
+        fh, fw = frame.shape[:2]
+        if fh < 100 or fw < 200:
+            return
+
+        ok, png_buf = cv2.imencode(".png", frame)
+        if not ok:
+            return
+
+        import Foundation
+        from Vision import VNRecognizeTextRequest, VNImageRequestHandler
+
+        png_data = Foundation.NSData.dataWithBytes_length_(png_buf.tobytes(), len(png_buf))
+        request = VNRecognizeTextRequest.alloc().init()
+        request.setRecognitionLevel_(0)  # Accurate
+        request.setUsesLanguageCorrection_(True)
+        request.setRecognitionLanguages_(['zh-Hant', 'zh-Hans', 'en-US'])
+        handler = VNImageRequestHandler.alloc().initWithData_options_(png_data, None)
+        success = handler.performRequests_error_([request], None)
+        if not success:
+            return
+
+        results = request.results() or []
+        if not results:
+            return
+
+        items = []
+        for obs in results:
+            cands = obs.topCandidates_(1)
+            if not cands:
+                continue
+            txt = cands[0].string().strip()
+            bb = obs.boundingBox()
+            px_x = int(bb.origin.x * fw)
+            px_y = int((1.0 - (bb.origin.y + bb.size.height)) * fh)
+            px_w = int(bb.size.width * fw)
+            px_h = int(bb.size.height * fh)
+            items.append({
+                "text": txt,
+                "x": px_x, "y": px_y, "w": px_w, "h": px_h,
+                "rel_x": bb.origin.x, "rel_y": bb.origin.y,
+                "rel_w": bb.size.width, "rel_h": bb.size.height,
+            })
+
+        items.sort(key=lambda it: it["y"])
+
+        def _is_chat_noise(t, rx):
+            # 過濾時間戳記（下午 7:17, 13:25 等）
+            if re.search(r'^(?:上午|下午|\bAM\b|\bPM\b)?\s*\d{1,2}:\d{2}', t, re.IGNORECASE) or re.search(r'^\d{1,2}:\d{2}$', t):
+                return True
+            # 過濾已讀與已讀人數
+            if re.search(r'^已讀(?:\s*\d+)?$', t) or (rx > 0.38 and re.match(r'^\d{1,3}$', t)):
+                return True
+            # 過濾畫面懸浮功能選單與系統動作按鈕
+            if any(k in t for k in ['另存新檔', '儲存', '傳送至Keep', 'Keep筆', '分享', '刪除', '收回', '貼圖', '置頂', '公告']):
+                return True
+            # 過濾系統公告與加入/退出
+            if any(k in t for k in ['加入聊天', '退出聊天', '已加入', '邀請', '以「']):
+                return True
+            # 過濾單獨 emoji 表情回應
+            if re.match(r'^[\U00010000-\U0010ffff\u2600-\u27bf\s\d]+$', t):
+                return True
+            return False
+
+        def _is_sender_header(it):
+            t = it["text"].strip()
+            rx = it["rel_x"]
+            ry = it["rel_y"]
+            # 視窗頂部標題列與底部輸入列不屬於對話訊息區間
+            if rx > 0.16 or ry < 0.06 or ry > 0.92:
+                return False
+            if _is_chat_noise(t, rx):
+                return False
+            if len(t) > 25 or t.startswith("@") or t.startswith("＠"):
+                return False
+            if any(k in t for k in ['回覆', '引用', 'reply', 'quote', '以「', '記事本', '嗨大家', '下午', '上午']):
+                return False
+            return True
+
+        # 掃描畫面上所有發言者，找出 Felisa 的發言回合
+        felisa_turns = []
+        for idx, it in enumerate(items):
+            if _is_sender_header(it) and is_felisa_sender_name(it["text"]):
+                felisa_turns.append(idx)
+
+        if not felisa_turns:
+            return
+
+        for sender_idx in felisa_turns:
+            sender_item = items[sender_idx]
+            sender_y = sender_item["y"]
+
+            # 收集此回合屬於 Felisa 對話氣泡範圍內的所有文字行
+            turn_lines = []
+            turn_max_y = sender_y
+
+            for j in range(sender_idx + 1, len(items)):
+                it = items[j]
+                # 垂直超出合理對話長度 (超過視窗 70% 高度) 視為結束
+                if it["y"] - sender_y > int(0.70 * fh):
+                    break
+                # 若遇到下一個使用者的姓名抬頭，代表當前發言回合結束
+                if _is_sender_header(it) and not is_felisa_sender_name(it["text"]):
+                    break
+                # 遇到系統加入/退出等分隔事件
+                if any(k in it["text"] for k in ['加入聊天', '退出聊天', '以「']):
+                    break
+                # 遇到雜訊、時間戳記、已讀、工具列等，跳過但不終止回合
+                if _is_chat_noise(it["text"], it["rel_x"]):
+                    continue
+
+                turn_lines.append(it)
+                turn_max_y = max(turn_max_y, it["y"] + it["h"])
+
+            # 依據對話氣泡垂直間距將同一回合的行分群（合併同一氣泡的多行，區隔連續發言氣泡）
+            bubbles = []
+            current_bubble = []
+            for line_item in turn_lines:
+                if not current_bubble:
+                    current_bubble.append(line_item)
+                else:
+                    prev = current_bubble[-1]
+                    gap = line_item["y"] - (prev["y"] + prev["h"])
+                    # 同一氣泡內的換行間距一般 <= 16px；大於 16px 視為分開的對話氣泡
+                    if gap <= 16:
+                        current_bubble.append(line_item)
+                    else:
+                        bubbles.append(current_bubble)
+                        current_bubble = [line_item]
+            if current_bubble:
+                bubbles.append(current_bubble)
+
+            # 檢查是否含有圖表/截圖媒體區塊
+            cropped_media_png = None
+            if turn_max_y - sender_y >= 140:
+                try:
+                    media_y1 = max(0, sender_y + int(sender_item["h"] * 0.8))
+                    media_y2 = min(fh, turn_max_y + 15)
+                    media_x1 = int(0.12 * fw)
+                    media_x2 = min(fw, int(0.85 * fw))
+                    if media_y2 - media_y1 >= 120 and media_x2 - media_x1 >= 180:
+                        crop_patch = frame[media_y1:media_y2, media_x1:media_x2]
+                        # 圖表/照片具備豐富色彩與較高色彩標準差
+                        if np.std(crop_patch) > 30:
+                            # 縮圖計算 Hash 進行圖片去重
+                            thumb = cv2.resize(cv2.cvtColor(crop_patch, cv2.COLOR_BGR2GRAY), (16, 16))
+                            img_hash = hashlib.md5(thumb.tobytes()).hexdigest()
+                            if img_hash not in _FELISA_PROCESSED_IMAGES:
+                                _ok, _pbuf = cv2.imencode(".png", crop_patch)
+                                if _ok:
+                                    cropped_media_png = _pbuf.tobytes()
+                                    _FELISA_PROCESSED_IMAGES.add(img_hash)
+                                    _save_felisa_state()
+                except Exception as e:
+                    logger.debug(f"Felisa 圖表截圖例外: {e}")
+
+            # 處理每個對話氣泡的發送
+            for b in bubbles:
+                bubble_text = "\n".join([it["text"] for it in b]).strip()
+                if not bubble_text:
+                    continue
+                if is_felisa_message_duplicate(bubble_text):
+                    continue
+
+                # 若伴隨圖表/截圖，合成為一張圖片推播發送
+                if cropped_media_png:
+                    caption = f"📢 【熊熊福利社】Felisa 最新發言與圖表：\n\n💬 「{bubble_text}」"
+                    send_felisa_telegram_notification(caption, raw_png_bytes=cropped_media_png)
+                    cropped_media_png = None  # 只附帶在第一個氣泡中發送，避免重複圖片
+                else:
+                    push_msg = f"📢 【熊熊福利社】Felisa 最新發言：\n\n💬 「{bubble_text}」"
+                    send_felisa_telegram_notification(push_msg)
+
+                record_felisa_message_processed(bubble_text)
+
+            # 若本回合只有圖表但沒有辨識出文字氣泡（純圖片發言）
+            if cropped_media_png:
+                caption = "📢 【熊熊福利社】Felisa 最新圖表分享"
+                send_felisa_telegram_notification(caption, raw_png_bytes=cropped_media_png)
+
+    except Exception as e:
+        logger.debug(f"偵測 Felisa 對話氣泡例外: {e}")
+
+
 def make_https_redirect_url(target_url):
     """將自訂 scheme (如 pionex://) 轉換為 LINE / TG 可直接點擊跳轉的 HTTPS 短網址"""
     try:
@@ -2765,6 +3126,8 @@ def start_monitor():
     if args.run_duration > 0:
         logger.info(f"⏱️  設定運行時間限制: {args.run_duration} 秒")
     logger.info("⏱️  截圖超時設定: 3 秒")
+    if getattr(args, "felisa_monitor", True):
+        logger.info("🐻 Felisa 專屬 Telegram 監控已啟用 (目標群組: 熊熊福利社，直傳 Telegram)")
 
     # 顯示大樹熊限領規則冷卻狀態
     is_cd, rem_sec, last_iso = get_dashuxiong_cooldown_remaining()
@@ -2889,6 +3252,11 @@ def start_monitor():
                         # 畫面沒變就跳過偵測（已處理過的 URL 由 processed_urls 去重）
                         if _frame_unchanged(window_id, frame):
                             continue
+
+                        # 針對「熊熊福利社」聊天室，專屬監控 Felisa 對話氣泡與圖表，只傳送到 Telegram
+                        if getattr(args, "felisa_monitor", True) and is_target_felisa_window(win_name):
+                            check_and_forward_felisa_messages(frame, win_name)
+
                         # 使用增強的 QR code 偵測
                         urls = detect_qrcodes(frame, save_debug=save_debug_next)
                         for u in urls:
