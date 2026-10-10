@@ -628,10 +628,19 @@ def get_line_window_image():
             return None
 
         all_frames = []
-        for window_info in line_windows:
-            frame = _capture_window_by_id(window_info["window_id"], window_info.get("bounds"))
-            if frame is not None:
-                all_frames.append((frame, window_info["window_id"], window_info["bounds"], window_info["name"]))
+        # 高速截圖模式：優先使用原生 Quartz API 一次截取全螢幕並快速裁切各視窗（~60ms，比循序 screencapture 快 100~200 倍）
+        full_img, scale = _take_fullscreen()
+        if full_img is not None:
+            for window_info in line_windows:
+                cropped = _crop_window(full_img, window_info["bounds"], scale)
+                if cropped is not None:
+                    all_frames.append((cropped, window_info["window_id"], window_info["bounds"], window_info["name"]))
+        else:
+            # 降級備援：個別視窗 screencapture
+            for window_info in line_windows:
+                frame = _capture_window_by_id(window_info["window_id"], window_info.get("bounds"))
+                if frame is not None:
+                    all_frames.append((frame, window_info["window_id"], window_info["bounds"], window_info["name"]))
 
         return all_frames if all_frames else None
 
@@ -2746,7 +2755,7 @@ def start_monitor():
     logger.info(f"� 日誌檔案: {log_file}")
     logger.info("�📍 已自動處理 Retina 螢幕解析度")
     logger.info("🔧 使用多種影像前處理方法提高辨識率")
-    logger.info("⚡ 每 0.5 秒檢查一次,快速反應")
+    logger.info("⚡ 每 0.1 秒極速高頻掃描，毫秒級即時反應")
     if args.refresh_interval > 0:
         logger.info(f"🔄 每 {args.refresh_interval} 秒自動激活 LINE 刷新訊息")
     else:
@@ -2886,16 +2895,16 @@ def start_monitor():
                         send_pionex_heartbeat()
                     last_heartbeat_time = time.monotonic()
 
-                # 定期激活 LINE 以刷新訊息（解決 LINE 在背景時訊息卡住問題）
+                # 定期激活 LINE 以刷新訊息（背景執行緒執行，不阻塞主迴圈）
                 if args.refresh_interval > 0 and current_time - last_refresh_time >= args.refresh_interval:
                     if get_system_idle_time() > IDLE_THRESHOLD:
-                        activate_line_for_refresh()
                         last_refresh_time = time.monotonic()
+                        threading.Thread(target=activate_line_for_refresh, daemon=True).start()
 
-                # 每 2 秒檢查一次系統錯誤對話框與授權對話框
-                if current_time - last_dismiss_time >= 2 and not _claiming_in_progress:
-                    dismiss_system_dialogs()
+                # 每 5 秒於背景執行緒檢查系統對話框（避免阻塞主監控迴圈 2.6 秒）
+                if current_time - last_dismiss_time >= 5 and not _claiming_in_progress:
                     last_dismiss_time = current_time
+                    threading.Thread(target=dismiss_system_dialogs, daemon=True).start()
 
                 frames = get_line_window_image()
                 if frames is not None:
@@ -3066,7 +3075,7 @@ def start_monitor():
                     )
                     break
 
-            time.sleep(0.5)
+            time.sleep(0.1)
     except KeyboardInterrupt:
         logger.info("\n🛑 監控已停止。")
         logger.info(f"📊 總共處理了 {len(processed_urls)} 個 QR codes")
