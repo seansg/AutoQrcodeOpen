@@ -22,6 +22,24 @@ done
 # 先殺掉舊進程並卸載，再重新載入
 pkill -f "AutoLINE_scan_qrcode.command" 2>/dev/null
 launchctl unload "$PLIST" 2>/dev/null
+
+# 重啟時重置大樹熊 6 小時限領冷卻狀態
+COOLDOWN_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/logs/dashuxiong_cooldown.json"
+if [ -f "$COOLDOWN_FILE" ]; then
+    /Users/sean/.asdf/installs/python/3.11.0/bin/python3 -c "
+import json
+try:
+    with open('$COOLDOWN_FILE', 'r') as f:
+        d = json.load(f)
+    d['last_claimed_timestamp'] = 0
+    d['last_claimed_time_iso'] = ''
+    d['last_claimed_token'] = ''
+    with open('$COOLDOWN_FILE', 'w') as f:
+        json.dump(d, f, indent=2)
+except Exception:
+    pass
+" 2>/dev/null
+fi
 # 永久略過 macOS Sequoia 的私密視窗選擇器確認彈窗（將提示到期日展延至 2099 年）
 REPLAYD_PLIST="$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"
 if [ -f "$REPLAYD_PLIST" ]; then

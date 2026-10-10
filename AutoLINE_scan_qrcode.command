@@ -130,6 +130,18 @@ parser.add_argument(
     action="store_true",
     help="同時掃描 Dia 瀏覽器視窗是否有 QR code (預設: 只掃 LINE)",
 )
+parser.add_argument(
+    "--reset-cooldown",
+    action="store_true",
+    default=True,
+    help="重啟時重置大樹熊 6 小時限領冷卻狀態 (預設: 啟用)",
+)
+parser.add_argument(
+    "--no-reset-cooldown",
+    action="store_false",
+    dest="reset_cooldown",
+    help="重啟時保留大樹熊 6 小時限領冷卻狀態",
+)
 args = parser.parse_args()
 if args.line_token:
     os.environ["LINE_CHANNEL_ACCESS_TOKEN"] = args.line_token
@@ -400,6 +412,8 @@ def get_dashuxiong_cooldown_remaining():
         with open(DASHUXIONG_COOLDOWN_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         last_time = float(data.get("last_claimed_timestamp", 0))
+        if last_time <= 0:
+            return False, 0.0, ""
         last_iso = data.get("last_claimed_time_iso", "")
         elapsed = time.time() - last_time
         if elapsed < DASHUXIONG_COOLDOWN_SECONDS:
@@ -443,6 +457,27 @@ def record_dashuxiong_claim(token_or_url=""):
         logger.info(f"💾 [大樹熊冷卻] 已更新領取時間戳: {iso} (6 小時內將跳過他的新紅包)")
     except Exception as e:
         logger.error(f"❌ 寫入大樹熊冷卻紀錄失敗: {e}")
+
+
+def reset_dashuxiong_cooldown():
+    """重置大樹熊 6 小時限領冷卻狀態，保留歷史紀錄但清除當前等待期（使新紅包可立即領取）。"""
+    if not os.path.exists(DASHUXIONG_COOLDOWN_FILE):
+        return
+    try:
+        with open(DASHUXIONG_COOLDOWN_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        data["last_claimed_timestamp"] = 0
+        data["last_claimed_time_iso"] = ""
+        data["last_claimed_token"] = ""
+        with open(DASHUXIONG_COOLDOWN_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        logger.info("🔄 [大樹熊冷卻] 重啟已重置 6 小時限領冷卻狀態（可立即領取新紅包）")
+    except Exception as e:
+        logger.debug(f"重置大樹熊冷卻紀錄失敗: {e}")
+
+
+if getattr(args, "reset_cooldown", True):
+    reset_dashuxiong_cooldown()
 
 
 def is_dashuxiong_sender(frame, message_rect):
