@@ -263,6 +263,9 @@ DASHUXIONG_COOLDOWN_HOURS = 6.0
 DASHUXIONG_COOLDOWN_SECONDS = DASHUXIONG_COOLDOWN_HOURS * 3600.0
 DASHUXIONG_COOLDOWN_FILE = os.path.join(script_dir, "logs", "dashuxiong_cooldown.json")
 DASHUXIONG_AVATAR_PATH = os.path.join(script_dir, "templates", "dashuxiong_avatar.png")
+DASHUXIONG_NAME_KEYWORDS = [
+    "大樹", "樹熊", "懂禮貌的熊", "懂禮貌", "董里曼", "禮貌的熊", "懂禮貌熊"
+]
 
 _dashuxiong_avatar_tmpl = None
 if os.path.exists(DASHUXIONG_AVATAR_PATH):
@@ -365,7 +368,7 @@ def is_dashuxiong_sender(frame, message_rect):
     message_rect: (x, y, w, h)
     回傳: (is_match: bool, score: float, match_reason: str)
     """
-    if frame is None or _dashuxiong_avatar_tmpl is None:
+    if frame is None:
         return False, 0.0, ""
 
     try:
@@ -383,48 +386,53 @@ def is_dashuxiong_sender(frame, message_rect):
         y2 = min(fh, ry + 180)
 
         sender_zone = frame[y1:y2, x1:x2]
-        th, tw = _dashuxiong_avatar_tmpl.shape[:2]
-        min_th = int(th * 0.80)
-        min_tw = int(tw * 0.80)
-        if sender_zone.shape[0] < min_th or sender_zone.shape[1] < min_tw:
+        if sender_zone.size == 0:
             return False, 0.0, ""
 
         best_score = 0.0
-        # 多尺度比對 (0.82x ~ 1.20x) 容忍不同視窗縮放比例
-        for scale in [0.82, 0.90, 1.0, 1.10, 1.20]:
-            target_w = int(tw * scale)
-            target_h = int(th * scale)
-            if target_w > sender_zone.shape[1] or target_h > sender_zone.shape[0]:
-                continue
-            scaled_tmpl = cv2.resize(
-                _dashuxiong_avatar_tmpl,
-                (target_w, target_h),
-                interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC,
-            )
-            res = cv2.matchTemplate(sender_zone, scaled_tmpl, cv2.TM_CCOEFF_NORMED)
-            _, max_val, _, _ = cv2.minMaxLoc(res)
-            if max_val > best_score:
-                best_score = max_val
+        if _dashuxiong_avatar_tmpl is not None:
+            th, tw = _dashuxiong_avatar_tmpl.shape[:2]
+            if sender_zone.shape[0] >= int(th * 0.70) and sender_zone.shape[1] >= int(tw * 0.70):
+                # 多尺度比對 (0.80x ~ 1.25x) 容忍不同視窗縮放比例
+                for scale in [0.80, 0.90, 1.0, 1.10, 1.25]:
+                    target_w = int(tw * scale)
+                    target_h = int(th * scale)
+                    if target_w > sender_zone.shape[1] or target_h > sender_zone.shape[0]:
+                        continue
+                    scaled_tmpl = cv2.resize(
+                        _dashuxiong_avatar_tmpl,
+                        (target_w, target_h),
+                        interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC,
+                    )
+                    res = cv2.matchTemplate(sender_zone, scaled_tmpl, cv2.TM_CCOEFF_NORMED)
+                    _, max_val, _, _ = cv2.minMaxLoc(res)
+                    if max_val > best_score:
+                        best_score = max_val
 
-        if best_score >= 0.72:
+        if best_score >= 0.70:
             return True, best_score, "avatar_match"
 
-        # 輔助：若文字 OCR 中在該區域出現「大樹熊」或「大樹」，亦視為命中（當頭貼被局部遮蔽時的備援）
+        # 輔助：若文字 OCR 中在發送者名稱區域出現大樹熊常用暱稱關鍵字（如「懂禮貌的熊」、「大樹」等），亦視為命中（當頭貼被局部遮蔽時的備援）
         if _VISION_AVAILABLE:
-            ok, pbuf = cv2.imencode(".png", sender_zone)
-            if ok:
-                import Foundation
-                from Vision import VNRecognizeTextRequest, VNImageRequestHandler
-                pdata = Foundation.NSData.dataWithBytes_length_(pbuf.tobytes(), len(pbuf))
-                req = VNRecognizeTextRequest.alloc().init()
-                req.setRecognitionLevel_(0)
-                req.setRecognitionLanguages_(['zh-Hant', 'zh-Hans'])
-                hnd = VNImageRequestHandler.alloc().initWithData_options_(pdata, None)
-                if hnd.performRequests_error_([req], None):
-                    for obs in (req.results() or []):
-                        for c in obs.topCandidates_(1):
-                            if "大樹" in c.string() or "樹熊" in c.string():
-                                return True, 1.0, f"name_match: {c.string()}"
+            name_y2 = min(fh, ry + 20)
+            name_x2 = min(fw, max(rx + rw + 100, 500))
+            name_zone = frame[y1:name_y2, 0:name_x2]
+            if name_zone.size > 0:
+                ok, pbuf = cv2.imencode(".png", name_zone)
+                if ok:
+                    import Foundation
+                    from Vision import VNRecognizeTextRequest, VNImageRequestHandler
+                    pdata = Foundation.NSData.dataWithBytes_length_(pbuf.tobytes(), len(pbuf))
+                    req = VNRecognizeTextRequest.alloc().init()
+                    req.setRecognitionLevel_(0)
+                    req.setRecognitionLanguages_(['zh-Hant', 'zh-Hans'])
+                    hnd = VNImageRequestHandler.alloc().initWithData_options_(pdata, None)
+                    if hnd.performRequests_error_([req], None):
+                        for obs in (req.results() or []):
+                            for c in obs.topCandidates_(1):
+                                s = c.string()
+                                if any(kw in s for kw in DASHUXIONG_NAME_KEYWORDS):
+                                    return True, 1.0, f"name_match: {s}"
 
         return False, best_score, "no_match"
     except Exception as e:
