@@ -497,8 +497,8 @@ def _capture_window_via_screencapture(window_id):
         fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="qrmon_")
         os.close(fd)
         result = subprocess.run(
-            ["screencapture", "-x", "-o", "-l", str(window_id), tmp_path],
-            capture_output=True, timeout=5,
+            ["screencapture", "-x", "-l", str(window_id), tmp_path],
+            capture_output=True, timeout=3,
         )
         if result.returncode != 0:
             logger.debug(f"screencapture 失敗 (wid={window_id}): {result.stderr.decode(errors='ignore').strip()}")
@@ -508,7 +508,7 @@ def _capture_window_via_screencapture(window_id):
         logger.debug(f"screencapture CLI 例外 (wid={window_id}): {e}")
         return None
     finally:
-        if tmp_path:
+        if tmp_path and os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
             except OSError:
@@ -516,14 +516,14 @@ def _capture_window_via_screencapture(window_id):
 
 
 def _capture_rect_via_screencapture(x, y, w, h):
-    """用 macOS screencapture -R 截取螢幕指定矩形區域（完全避開 macOS 15+ 隱私彈窗）"""
+    """用 macOS screencapture -R 截取螢幕指定矩形區域"""
     tmp_path = None
     try:
         fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="qrmon_rect_")
         os.close(fd)
         result = subprocess.run(
             ["screencapture", "-x", f"-R{x},{y},{w},{h}", tmp_path],
-            capture_output=True, timeout=5,
+            capture_output=True, timeout=3,
         )
         if result.returncode != 0:
             return None
@@ -540,20 +540,9 @@ def _capture_rect_via_screencapture(x, y, w, h):
 
 
 def _capture_window_by_id(window_id, bounds=None):
-    """截取指定視窗（優先使用 screencapture CLI，若失敗則退回以視窗 bounds 區域截取，完全避開 macOS 15+ 略過私密視窗選擇器安全彈窗）"""
+    """截取指定視窗（使用 screencapture -l 單一視窗截取，避開前景遮蔽與安全彈窗，保證只截取該視窗）"""
     try:
-        img = _capture_window_via_screencapture(window_id)
-        if img is not None:
-            return img
-        if bounds:
-            x = int(bounds.get("X", 0))
-            y = int(bounds.get("Y", 0))
-            w = int(bounds.get("Width", 0))
-            h = int(bounds.get("Height", 0))
-            if w > 0 and h > 0:
-                img_rect = _capture_rect_via_screencapture(x, y, w, h)
-                if img_rect is not None:
-                    return img_rect
+        return _capture_window_via_screencapture(window_id)
     except Exception as e:
         logger.debug(f"視窗截取失敗 (wid={window_id}): {e}")
     return None
@@ -583,64 +572,118 @@ def _capture_window_by_id_fallback(window_id):
 
 
 # 掃描 QR code / 文字連結 / 密語的來源視窗（owner 名稱關鍵字）。
-# 預設支援所有通訊軟體聊天室（LINE 所有群組與獨立視窗、Telegram、Discord、WeChat 等），不侷限單一聊天室。
-SCAN_WINDOW_OWNERS = ["LINE", "Telegram", "Discord", "WeChat"]
+# 預設僅掃描 LINE 聊天室視窗，不掃描其他通訊軟體或應用程式。
+SCAN_WINDOW_OWNERS = ["LINE"]
 if args.scan_dia:
     SCAN_WINDOW_OWNERS.append("Dia")
     logger.info("🔍 已啟用掃描 Dia 瀏覽器 QR code")
 
 
 def get_line_window_image():
-    """截取所有監控來源視窗畫面（LINE 所有群組/獨立聊天室/主視窗、Telegram 等，即使被遮住或非焦點也能截取）
+    """截取所有監控來源視窗畫面（只監控 LINE 聊天室視窗，並避開被前景其他應用程式遮蔽之區域）
     回傳 list of (frame, window_id, bounds, name) 或 None"""
     try:
-        options = Quartz.kCGWindowListOptionAll
+        # 使用 OnScreenOnly 取得目前螢幕上所有可見視窗，順序由前景到背景 (z-order)
+        options = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
         window_list = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID)
 
-        line_windows = []
+        front_non_target_rects = []
+        raw_target_windows = []
+
         for window in window_list:
             owner = window.get("kCGWindowOwnerName", "")
-            # 精確匹配擁有者名稱，避免如 LineCall、LINE.MediaService 等非聊天服務被誤收錄
-            if not any(owner.lower() == target.lower() for target in SCAN_WINDOW_OWNERS):
+            layer = window.get("kCGWindowLayer", 0)
+            # 排除非標準視窗層（如選單、懸浮圖示）
+            if layer != 0:
                 continue
             # 排除非螢幕上、已最小化或隱藏之視窗
             if not window.get("kCGWindowIsOnscreen", False):
-                continue
-            # 排除非標準視窗層（如選單、懸浮圖示）
-            if window.get("kCGWindowLayer", 0) != 0:
                 continue
 
             bounds = window.get("kCGWindowBounds", {})
             w_px = int(bounds.get("Width", 0))
             h_px = int(bounds.get("Height", 0))
-            # 掃描所有有效聊天視窗（包含 LINE 主視窗、所有群組與個別聊天室，門檻放寬至 200px 確保不漏任何縮小視窗）
-            if w_px >= 200 and h_px >= 200:
-                win_name = window.get("kCGWindowName", "").strip()
-                display_name = f"{owner}: {win_name}" if win_name else f"{owner} 主視窗"
-                line_windows.append({
-                    "window_id": window.get("kCGWindowNumber", 0),
-                    "name": display_name,
-                    "owner": owner,
-                    "bounds": bounds,
-                })
+            x_px = int(bounds.get("X", 0))
+            y_px = int(bounds.get("Y", 0))
+
+            if w_px < 50 or h_px < 50:
+                continue
+
+            rect = (x_px, y_px, w_px, h_px)
+            is_target_owner = any(owner.lower() == target.lower() for target in SCAN_WINDOW_OWNERS)
+
+            if not is_target_owner:
+                # 記錄此前景非目標視窗的位置與大小（用以判斷後續 LINE 視窗是否被遮蔽）
+                front_non_target_rects.append((owner, window.get("kCGWindowName", ""), rect))
+            else:
+                # 掃描有效聊天視窗（門檻 200px 確保不漏任何縮小視窗）
+                if w_px >= 200 and h_px >= 200:
+                    win_name = window.get("kCGWindowName", "").strip()
+
+                    # 計算此目標視窗是否被前景其他非目標應用程式遮蔽
+                    w_area = w_px * h_px
+                    occluded_area = 0
+                    for _, _, f_rect in front_non_target_rects:
+                        ix = max(rect[0], f_rect[0])
+                        iy = max(rect[1], f_rect[1])
+                        iw = min(rect[0] + rect[2], f_rect[0] + f_rect[2]) - ix
+                        ih = min(rect[1] + rect[3], f_rect[1] + f_rect[3]) - iy
+                        if iw > 0 and ih > 0:
+                            occluded_area += (iw * ih)
+                    occlusion_ratio = occluded_area / w_area if w_area > 0 else 0
+
+                    display_name = f"{owner}: {win_name}" if win_name else f"{owner} 主視窗"
+                    raw_target_windows.append({
+                        "window_id": window.get("kCGWindowNumber", 0),
+                        "name": display_name,
+                        "win_name": win_name,
+                        "owner": owner,
+                        "bounds": bounds,
+                        "occlusion_ratio": occlusion_ratio,
+                    })
+
+        if not raw_target_windows:
+            return None
+
+        # 過濾非聊天室視窗：
+        # 若已有具體聊天室（視窗名稱非空且非 LINE），則排除 LINE 主好友名單/選單視窗 (名稱為空或 LINE)
+        has_named_chat = any(w["win_name"] and w["win_name"].lower() != "line" for w in raw_target_windows)
+        line_windows = []
+        for w in raw_target_windows:
+            if has_named_chat and (not w["win_name"] or w["win_name"].lower() == "line"):
+                continue
+            line_windows.append(w)
 
         if not line_windows:
             return None
 
         all_frames = []
-        # 高速截圖模式：優先使用原生 Quartz API 一次截取全螢幕並快速裁切各視窗（~60ms，比循序 screencapture 快 100~200 倍）
+        # 高速截圖模式：優先使用原生 Quartz API 一次截取全螢幕並快速裁切各視窗（~60ms）
         full_img, scale = _take_fullscreen()
-        if full_img is not None:
-            for window_info in line_windows:
-                cropped = _crop_window(full_img, window_info["bounds"], scale)
-                if cropped is not None:
-                    all_frames.append((cropped, window_info["window_id"], window_info["bounds"], window_info["name"]))
-        else:
-            # 降級備援：個別視窗 screencapture
-            for window_info in line_windows:
-                frame = _capture_window_by_id(window_info["window_id"], window_info.get("bounds"))
+
+        for window_info in line_windows:
+            wid = window_info["window_id"]
+            bounds = window_info["bounds"]
+            name = window_info["name"]
+            is_occluded = window_info["occlusion_ratio"] > 0.05
+
+            if is_occluded:
+                # 視窗被其他應用程式（如 Safari、Terminal 等）遮蔽！
+                # 絕對不可從全螢幕裁切，否則會掃到覆蓋在上面的非 LINE 內容（例如 Safari 網頁文字）
+                # 改用 screencapture -l 直接單獨截取該視窗（無視遮蔽，只抓該視窗）
+                frame = _capture_window_by_id(wid)
                 if frame is not None:
-                    all_frames.append((frame, window_info["window_id"], window_info["bounds"], window_info["name"]))
+                    all_frames.append((frame, wid, bounds, name))
+            else:
+                # 未被遮蔽：直接從全螢幕高速裁切
+                if full_img is not None:
+                    cropped = _crop_window(full_img, bounds, scale)
+                    if cropped is not None:
+                        all_frames.append((cropped, wid, bounds, name))
+                else:
+                    frame = _capture_window_by_id(wid)
+                    if frame is not None:
+                        all_frames.append((frame, wid, bounds, name))
 
         return all_frames if all_frames else None
 
@@ -2127,8 +2170,8 @@ def activate_line_for_refresh():
     if _claiming_in_progress:
         logger.debug("正在領取紅包，跳過 LINE 刷新")
         return False
-    # 領取完成後 30 秒內也不刷新，避免干擾瀏覽器
-    if time.monotonic() - _last_claim_start_time < 30:
+    # 領取完成後 5 秒內不刷新，避免干擾瀏覽器動畫
+    if time.monotonic() - _last_claim_start_time < 5:
         logger.debug("剛完成紅包領取，跳過 LINE 刷新")
         return False
     try:
@@ -2622,6 +2665,11 @@ def auto_click_pionex_buttons(target_url=""):
             _do_auto_click(target_url)
         finally:
             _claiming_in_progress = False
+            # 領取流程結束（無論成功或失敗），重新將 LINE 視窗激活回前景，避免 LINE 被瀏覽器遮蔽
+            try:
+                subprocess.run(["osascript", "-e", 'tell application "LINE" to activate'], timeout=2)
+            except Exception:
+                pass
 
 
 def _do_auto_click(target_url=""):
