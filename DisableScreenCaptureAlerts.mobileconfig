@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadType</key>
+            <string>com.apple.applicationaccess</string>
+            <key>PayloadVersion</key>
+            <integer>1</integer>
+            <key>PayloadIdentifier</key>
+            <string>com.apple.applicationaccess.disableScreenCaptureAlerts</string>
+            <key>PayloadUUID</key>
+            <string>B6D2185B-3EE1-4C59-96A5-2313627C8733</string>
+            <key>PayloadDisplayName</key>
+            <string>略過螢幕擷取提醒 (Disable Screen Capture Alerts)</string>
+            <key>forceBypassScreenCaptureAlert</key>
+            <true/>
+        </dict>
+    </array>
+    <key>PayloadDisplayName</key>
+    <string>永久略過螢幕擷取隱私提醒</string>
+    <key>PayloadIdentifier</key>
+    <string>com.sean.disableScreenCaptureAlerts</string>
+    <key>PayloadType</key>
+    <string>Configuration</string>
+    <key>PayloadUUID</key>
+    <string>3D6D2E0A-5A0D-4C9D-A3D8-05B5EB6A9D92</string>
+    <key>PayloadVersion</key>
+    <integer>1</integer>
+    <key>PayloadDescription</key>
+    <string>在 macOS 15+ Sequoia 中永久略過「要求略過系統私密視窗選擇器」之週期性彈窗。</string>
+</dict>
+</plist>

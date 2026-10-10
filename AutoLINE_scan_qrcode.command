@@ -249,14 +249,16 @@ def _silently_dismiss_sequoia_dialog():
             tell application "System Events"
                 if exists (process "UserNotificationCenter") then
                     tell process "UserNotificationCenter"
-                        repeat with w in every window
-                            repeat with b in (every button of w)
-                                set bName to (name of b)
-                                if bName is "允許" or bName is "Allow" then
-                                    click b
-                                    return
-                                end if
-                            end repeat
+                        set winList to every window
+                        repeat with w in winList
+                            try
+                                repeat with b in (every button of w)
+                                    if (name of b is "允許" or name of b is "Allow") then
+                                        click b
+                                        exit repeat
+                                    end if
+                                end repeat
+                            end try
                         end repeat
                     end tell
                 end if
@@ -268,11 +270,11 @@ def _silently_dismiss_sequoia_dialog():
 
 
 def _start_dismiss_daemon():
-    """啟動前 10 秒短期背景檢查，自動且靜默點擊任何剛跳出的權限彈窗"""
+    """在背景常駐持續靜默檢查，一旦有權限彈窗即刻自動點擊『允許』，徹底消除畫面干擾"""
     def _loop():
-        for _ in range(20):
+        while True:
             _silently_dismiss_sequoia_dialog()
-            time.sleep(0.5)
+            time.sleep(1.0)
     threading.Thread(target=_loop, daemon=True).start()
 
 
@@ -609,6 +611,9 @@ SCAN_WINDOW_OWNERS = ["LINE"]
 if args.scan_dia:
     SCAN_WINDOW_OWNERS.append("Dia")
     logger.info("🔍 已啟用掃描 Dia 瀏覽器 QR code")
+    
+_last_occluded_capture_time = {}
+_last_occluded_frames = {}
 
 
 def get_line_window_image():
@@ -702,10 +707,16 @@ def get_line_window_image():
             if is_occluded:
                 # 視窗被其他應用程式（如 Safari、Terminal 等）遮蔽！
                 # 絕對不可從全螢幕裁切，否則會掃到覆蓋在上面的非 LINE 內容（例如 Safari 網頁文字）
-                # 改用 screencapture -l 直接單獨截取該視窗（無視遮蔽，只抓該視窗）
-                frame = _capture_window_by_id(wid)
-                if frame is not None:
-                    all_frames.append((frame, wid, bounds, name))
+                # 改用 screencapture -l 直接單獨截取該視窗（節流至 1.2 秒一次，避免高頻調用觸發系統警報）
+                now_m = time.monotonic()
+                if now_m - _last_occluded_capture_time.get(wid, 0) >= 1.2:
+                    frame = _capture_window_by_id(wid)
+                    if frame is not None:
+                        _last_occluded_frames[wid] = frame
+                        _last_occluded_capture_time[wid] = now_m
+                        all_frames.append((frame, wid, bounds, name))
+                elif wid in _last_occluded_frames:
+                    all_frames.append((_last_occluded_frames[wid], wid, bounds, name))
             else:
                 # 未被遮蔽：直接從全螢幕高速裁切
                 if full_img is not None:
