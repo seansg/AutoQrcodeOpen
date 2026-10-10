@@ -1701,14 +1701,15 @@ def is_felisa_message_duplicate(text):
             return True
 
         # 2. 包含關係（子字串）且長度比例 > 0.4
-        if cand_clean in old_clean or old_clean in cand_clean:
-            if min(len(cand_clean), len(old_clean)) / max(len(cand_clean), len(old_clean)) >= 0.40:
-                return True
+        if min(len(cand_clean), len(old_clean)) >= 3:
+            if cand_clean in old_clean or old_clean in cand_clean:
+                if min(len(cand_clean), len(old_clean)) / max(len(cand_clean), len(old_clean)) >= 0.40:
+                    return True
 
-        # 3. 模糊相似度 (SequenceMatcher)
-        ratio = difflib.SequenceMatcher(None, cand_clean, old_clean).ratio()
-        if ratio >= 0.65:
-            return True
+            # 3. 模糊相似度 (SequenceMatcher)
+            ratio = difflib.SequenceMatcher(None, cand_clean, old_clean).ratio()
+            if ratio >= 0.65:
+                return True
 
         # 4. 字元集合重疊率 (防止 OCR 錯別字如「群友先吃」vs「jny友先吃」)
         c_set, o_set = set(cand_clean), set(old_clean)
@@ -1756,13 +1757,62 @@ def send_felisa_telegram_notification(text, raw_png_bytes=None):
         return False
 
 
+def find_reply_separator_line(frame, y_min, y_max, min_x=None):
+    """
+    偵測 LINE 對話氣泡中「引用回覆」的橫向分隔線 (通常為 1~2px 實心灰色分隔線，BGR 約 [221, 221, 221])。
+    回傳分隔線的最底部 y 座標，若無則回傳 None。
+    """
+    if frame is None:
+        return None
+    try:
+        fh, fw = frame.shape[:2]
+        y_min = max(0, int(y_min))
+        y_max = min(fh, int(y_max))
+        if y_max <= y_min:
+            return None
+
+        # 估算氣泡內橫向取樣區間 (避開氣泡圓角邊界與右側多餘區域)
+        if min_x is not None and min_x > 0:
+            x1 = max(10, int(min_x) + 15)
+            x2 = min(fw - 10, x1 + 130)
+        else:
+            x1 = int(0.18 * fw)
+            x2 = min(fw - 10, int(0.38 * fw))
+
+        if x2 - x1 < 50:
+            return None
+
+        last_line_y = None
+        for y in range(y_min, y_max):
+            row = frame[y, x1:x2]
+            # 1. 檢查整行顏色標準差極低 (平整實線)
+            if np.std(row) < 3.0:
+                # 2. 檢查是否為灰階 (B, G, R 色彩通道差異 <= 4)
+                diff = np.max(np.abs(row[:, 0].astype(int) - row[:, 1].astype(int))) + \
+                       np.max(np.abs(row[:, 1].astype(int) - row[:, 2].astype(int)))
+                if diff <= 4:
+                    # 3. 檢查灰色明度 (實體視窗 BGR 約為 221，容許區間 205 ~ 235)
+                    mean_val = np.mean(row)
+                    if 205 <= mean_val <= 235:
+                        last_line_y = y
+            elif last_line_y is not None:
+                # 已找到分隔線且已跨過該線，直接結束搜尋
+                break
+
+        return last_line_y
+    except Exception as e:
+        logger.debug(f"偵測引用回覆分隔線例外: {e}")
+        return None
+
+
 def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利社—交流群"):
     """
     針對熊熊福利社聊天室視窗，深度解析 LINE 對話氣泡結構：
     1. 透過 Vision OCR 精準定位發言者抬頭 Felisa (x <= 0.16，排除引用回覆卡片與 @felisa 內縮行)
     2. 識別目標發言者底下的所有訊息區塊，嚴格過濾時間戳記 (下午 7:17, 10:20 等)、已讀標記、浮動工具列
-    3. 嚴格依據對話氣泡垂直間距與邊界組合完整訊息，杜絕跨發言者誤收與圖片迴圈重複廣播
-    4. 嚴格只透過 Telegram Bot 發送，不經過 LINE Messaging API
+    3. 自動偵測「引用回覆」橫向分隔線，剔除分隔線上方之歷史引用內容與被引用者抬頭，僅傳送分隔線下方 Felisa 真實回覆
+    4. 嚴格依據對話氣泡垂直間距與邊界組合完整訊息，杜絕跨發言者誤收與圖片迴圈重複廣播
+    5. 嚴格只透過 Telegram Bot 發送，不經過 LINE Messaging API
     """
     if not _VISION_AVAILABLE or frame is None:
         return
@@ -1829,8 +1879,8 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
             # 4. 右側已讀數字 (如 12, 5)
             if rx > 0.38 and re.match(r'^\d{1,3}$', t_clean):
                 return True
-            # 5. 純表情符號
-            if re.match(r'^[\U00010000-\U0010ffff\u2600-\u27bf\s\d]+$', t_clean):
+            # 5. 純表情符號 (排除純數字，避免誤刪群組常見之 1, 2, +1 等回覆)
+            if re.match(r'^[\U00010000-\U0010ffff\u2600-\u27bf\s]+$', t_clean):
                 return True
             return False
 
@@ -1859,7 +1909,7 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
             sender_item = items[sender_idx]
             sender_y = sender_item["y"]
             prev_y = sender_y
-            turn_lines = []
+            candidate_items = []
 
             for j in range(sender_idx + 1, len(items)):
                 it = items[j]
@@ -1869,9 +1919,9 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                 # 若遇到下一個使用者的姓名抬頭，代表當前發言回合結束
                 if _is_sender_header(it):
                     break
-                # 若與上一行垂直間隔超過 85px，代表跨越到不同訊息區塊，回合結束
+                # 若與上一行垂直間隔超過 100px，代表跨越到不同訊息區塊，回合結束
                 gap = it["y"] - prev_y
-                if gap > 85:
+                if gap > 100:
                     break
                 prev_y = it["y"]
 
@@ -1879,7 +1929,26 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                 if _is_chat_noise(it["text"], it["rel_x"]):
                     continue
 
-                # 排除引用回覆抬頭中的姓名重複行 (如 "Felisa")
+                candidate_items.append(it)
+
+            if not candidate_items:
+                continue
+
+            # 偵測對話氣泡內是否存在引用回覆分隔線（實心灰線）
+            min_x = min(it["x"] for it in candidate_items)
+            max_y = max(it["y"] + it["h"] for it in candidate_items)
+            sep_y = find_reply_separator_line(frame, sender_y, max_y, min_x=min_x)
+            if sep_y is not None:
+                logger.info(f"🔍 [Felisa 引用回覆] 偵測到回覆分隔線 (y={sep_y})，剔除分隔線上方之歷史引用")
+
+            turn_lines = []
+            for it in candidate_items:
+                # 若存在引用回覆分隔線，嚴格剔除分隔線上方之歷史引用內容與被引用者抬頭
+                if sep_y is not None and it["y"] <= sep_y:
+                    logger.debug(f"跳過引用內容: {it['text']} (y={it['y']} <= sep_y={sep_y})")
+                    continue
+
+                # 排除發言者姓名重複行 (如 'Felisa', '@felisa')
                 if it["text"].strip().lower() in ['felisa', '@felisa', 'felis', 'elisa']:
                     continue
 
@@ -1890,8 +1959,14 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
 
             bubble_text = "\n".join(turn_lines).strip()
             clean_content = re.sub(r'[^\w\u4e00-\u9fa5]', '', bubble_text.lower())
-            # 訊息內容至少需有 2 個有效字元（排除零散雜字如單字母 "F", "1", "刀"）
-            if len(clean_content) < 2 and clean_content not in ['好', '收', '對', 'ok', '+1']:
+            # 訊息有效性檢查：單字需為有效回覆意向詞（如 1, 2, +1, 好, 收, ok 等），避免零散雜字誤報
+            valid_single_char = {
+                '1', '2', '3', '0', '+1', '-1',
+                '好', '收', '對', '是', '恩', '嗯', '可', '行', '穩',
+                '買', '賣', '多', '空', '排', '跟', '謝', '推',
+                'ok', 'yes', 'no'
+            }
+            if len(clean_content) < 2 and clean_content not in valid_single_char:
                 continue
 
             # 去重判定
