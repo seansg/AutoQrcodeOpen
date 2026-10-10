@@ -21,7 +21,21 @@ done
 
 # 先殺掉舊進程並卸載，再重新載入
 pkill -f "AutoLINE_scan_qrcode.command" 2>/dev/null
-launchctl unload "$PLIST" 2>/dev/null
+# 永久略過 macOS Sequoia 的私密視窗選擇器確認彈窗（將提示到期日展延至 2099 年）
+REPLAYD_PLIST="$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"
+if [ -f "$REPLAYD_PLIST" ]; then
+    PYTHON_BIN="/Users/sean/.asdf/installs/python/3.11.0/bin/python3.11"
+    for P in "$PYTHON_BIN" "${PYTHON_BIN%.11}"; do
+        defaults write "$REPLAYD_PLIST" "$P" -dict \
+            kScreenCaptureApprovalLastAlerted -date "2099-01-01T00:00:00Z" \
+            kScreenCaptureApprovalLastUsed -date "2099-01-01T00:00:00Z" \
+            kScreenCapturePrivacyHintDate -date "2099-01-01T00:00:00Z" \
+            kScreenCaptureAlertableUsageCount -int 0 \
+            kScreenCapturePrivacyHintPolicy -int 7776000 2>/dev/null
+    done
+    killall -HUP replayd 2>/dev/null
+fi
+
 launchctl load "$PLIST"
 
 echo "✅ 監控已啟動${*:+（參數：$*）}"

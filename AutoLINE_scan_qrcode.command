@@ -219,6 +219,30 @@ def clean_debug_screenshots(max_keep=20):
 
 clean_debug_screenshots(20)
 
+def extend_screencapture_approval():
+    """永久展延 macOS Sequoia 螢幕擷取權限到 2099 年，杜絕『略過私密視窗選擇器』週期性彈窗"""
+    try:
+        replayd_plist = os.path.expanduser("~/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist")
+        if not os.path.exists(replayd_plist):
+            return
+        py_bin = sys.executable
+        future_date = "2099-01-01T00:00:00Z"
+        targets = list(dict.fromkeys([py_bin, os.path.realpath(py_bin)]))
+        for p in targets:
+            subprocess.run([
+                "defaults", "write", replayd_plist, p, "-dict",
+                "kScreenCaptureApprovalLastAlerted", "-date", future_date,
+                "kScreenCaptureApprovalLastUsed", "-date", future_date,
+                "kScreenCapturePrivacyHintDate", "-date", future_date,
+                "kScreenCaptureAlertableUsageCount", "-int", "0",
+                "kScreenCapturePrivacyHintPolicy", "-int", "7776000"
+            ], capture_output=True, timeout=2)
+        subprocess.run(["killall", "-HUP", "replayd"], capture_output=True, timeout=2)
+    except Exception:
+        pass
+
+extend_screencapture_approval()
+
 _ZXING_AVAILABLE = False
 _PYZBAR_AVAILABLE = False
 
