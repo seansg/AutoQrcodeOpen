@@ -961,11 +961,9 @@ def _is_invalid_passphrase(code):
 
 
 def extract_pionex_passphrases(items):
-    """從 Vision OCR 辨識結果中提取所有 Pionex 紅包密語（如 YYRE6DMA、DFU2N2KV）。
-    支援：
-    1. 純文字單行比對（複製紅包密語 YYRE6DMA、密語：YYRE6DMA 等）
-    2. 空間關聯比對（紅包創建成功 UI 卡片：左側「複製紅包密語」，同行右側或正下方為密語代碼）
-    3. 全文組合比對
+    """從 Vision OCR 辨識結果中提取純文字聊天訊息的 Pionex 紅包密語（如「密語：DFU2N2KV」、「複製紅包密語 YYRE6DMA」）。
+    注意：新版紅包圖片卡片由 extract_pionex_cards_in_frame 獨立進行橘色卡片輪廓定位辨識。
+    此處嚴格僅比對單行明確包含「密語/暗號」關鍵字之文字訊息，不再做全視窗模糊空間湊對，避免將暱稱、商標誤判為密語。
     回傳 set of passphrases（大寫）。
     """
     import re
@@ -976,68 +974,23 @@ def extract_pionex_passphrases(items):
     formatted = []
     for it in items:
         if isinstance(it, str):
-            formatted.append({'text': it, 'x': 0.0, 'y': 0.0, 'w': 0.0, 'h': 0.0})
+            formatted.append({'text': it})
         elif isinstance(it, dict):
             formatted.append(it)
 
-    single_line_patterns = [
-        r'(?:[複製复制臺欄機製][製絮智]?|[口凸])?\s*(?:紅包|红包|[紅財][包位怡]?)?\s*(?:密[語语碼码]|[曲密][語話誌間]?)\s*[\s:：【\[\(\"\'「『是為为]*([A-Za-z0-9]{6,12})',
-        r'密[語语碼码][\s:：【\[\(\"\'「『是為为]*([A-Za-z0-9]{6,12})',
-        r'紅包[^\w\s]*密[語语][\s:：]*([A-Za-z0-9]{6,12})',
+    strict_single_line_patterns = [
+        r'(?:[複製复制臺欄機製][製絮智]?|[口凸])?\s*(?:紅包|红包|[紅財][包位怡]?)?\s*(?:密[語语碼码]|暗[號号])\s*[\s:：【\[\(\"\'「『是為为=-]*([A-Za-z0-9]{6,12})',
+        r'(?:密[語语碼码]|暗[號号])\s*[\s:：【\[\(\"\'「『是為为=-]*([A-Za-z0-9]{6,12})',
     ]
 
-    # 1. 單行逐一比對
+    # 嚴格單行逐一比對（關鍵字與代碼必須在同一行文字內）
     for it in formatted:
         t = it['text'].strip()
-        for p in single_line_patterns:
+        for p in strict_single_line_patterns:
             for m in re.finditer(p, t, re.IGNORECASE):
                 code = m.group(1).strip().upper()
                 if len(code) >= 6 and not _is_invalid_passphrase(code):
                     passphrases.add(code)
-
-    # 2. 空間關聯比對（針對卡片 UI：標籤在左，密語在同行右側或正下方）
-    # 排除 LINE 圖片浮動工具列按鈕（「儲存|另存新檔 分享|傳送至Keep筆記」）
-    label_items = [
-        it for it in formatted
-        if re.search(r'(?:密[語语碼码]|紅包|红包|分享連結|生成分享圖|創建成功|创建成功|丹麥|建基)', it['text'])
-        and not any(ignore in it['text'] for ignore in ['另存新檔', 'Keep筆記', 'Keep筆言', 'Keep', '傳送至'])
-    ]
-    if not label_items:
-        label_items = [
-            it for it in formatted
-            if re.search(r'(?:[複製复制臺欄機製][製絮智]?|[口凸])\s*(?:紅包|红包|[紅財][包位怡]?)?\s*(?:密[語语碼码]|[曲密][語話誌間]?)', it['text'])
-            and not any(ignore in it['text'] for ignore in ['另存新檔', 'Keep筆記', 'Keep筆言', 'Keep', '傳送至'])
-        ]
-
-    for lbl in label_items:
-        lbl_y = lbl['y']
-        lbl_x = lbl['x']
-        lbl_h = max(lbl['h'], 0.015)
-
-        for candidate in formatted:
-            c_text = candidate['text'].strip()
-            if not re.match(r'^[A-Za-z0-9]{6,12}$', c_text):
-                continue
-            if _is_invalid_passphrase(c_text):
-                continue
-
-            # 同一行且在右側
-            if abs(lbl_y - candidate['y']) <= lbl_h * 1.5:
-                if candidate['x'] >= lbl_x - 0.05:
-                    passphrases.add(c_text.upper())
-
-            # 在標籤下方合理範圍內（同卡片區域內，垂直距離 <= 0.22，水平距離 <= 0.40）
-            elif 0 < (lbl_y - candidate['y']) <= 0.22:
-                if abs(lbl_x - candidate['x']) < 0.40:
-                    passphrases.add(c_text.upper())
-
-    # 3. 全文拼接比對
-    combined = ' '.join([it['text'] for it in formatted])
-    for p in single_line_patterns:
-        for m in re.finditer(p, combined, re.IGNORECASE):
-            code = m.group(1).strip().upper()
-            if len(code) >= 6 and not _is_invalid_passphrase(code):
-                passphrases.add(code)
 
     # 優先保留 8 字元標準密語
     has_8 = {p for p in passphrases if len(p) == 8}
