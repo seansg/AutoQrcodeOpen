@@ -948,6 +948,18 @@ def extract_pionex_cards_in_frame(frame):
     return tokens
 
 
+def _is_invalid_passphrase(code):
+    """檢查是否為無效密語（排除商標字、系統按鈕名等）"""
+    if not code:
+        return True
+    c = code.lower()
+    if 'pionex' in c:  # 排除所有包含 pionex 的商標/Logo辨識字串 (如 PPIONEX, FPIONEX, PIONEX)
+        return True
+    if c in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'safari', 'chrome', 'keep', 'line']:
+        return True
+    return False
+
+
 def extract_pionex_passphrases(items):
     """從 Vision OCR 辨識結果中提取所有 Pionex 紅包密語（如 YYRE6DMA、DFU2N2KV）。
     支援：
@@ -980,18 +992,21 @@ def extract_pionex_passphrases(items):
         for p in single_line_patterns:
             for m in re.finditer(p, t, re.IGNORECASE):
                 code = m.group(1).strip().upper()
-                if len(code) >= 6 and code.lower() not in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'pionex']:
+                if len(code) >= 6 and not _is_invalid_passphrase(code):
                     passphrases.add(code)
 
     # 2. 空間關聯比對（針對卡片 UI：標籤在左，密語在同行右側或正下方）
+    # 排除 LINE 圖片浮動工具列按鈕（「儲存|另存新檔 分享|傳送至Keep筆記」）
     label_items = [
         it for it in formatted
-        if re.search(r'(?:密[語语碼码]|紅包|红包|分享連結|生成分享圖|分享|生成|創建|创建|成功|丹麥|建基)', it['text'])
+        if re.search(r'(?:密[語语碼码]|紅包|红包|分享連結|生成分享圖|創建成功|创建成功|丹麥|建基)', it['text'])
+        and not any(ignore in it['text'] for ignore in ['另存新檔', 'Keep筆記', 'Keep筆言', 'Keep', '傳送至'])
     ]
     if not label_items:
         label_items = [
             it for it in formatted
             if re.search(r'(?:[複製复制臺欄機製][製絮智]?|[口凸])\s*(?:紅包|红包|[紅財][包位怡]?)?\s*(?:密[語语碼码]|[曲密][語話誌間]?)', it['text'])
+            and not any(ignore in it['text'] for ignore in ['另存新檔', 'Keep筆記', 'Keep筆言', 'Keep', '傳送至'])
         ]
 
     for lbl in label_items:
@@ -1003,7 +1018,7 @@ def extract_pionex_passphrases(items):
             c_text = candidate['text'].strip()
             if not re.match(r'^[A-Za-z0-9]{6,12}$', c_text):
                 continue
-            if c_text.lower() in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'pionex']:
+            if _is_invalid_passphrase(c_text):
                 continue
 
             # 同一行且在右側
@@ -1021,7 +1036,7 @@ def extract_pionex_passphrases(items):
     for p in single_line_patterns:
         for m in re.finditer(p, combined, re.IGNORECASE):
             code = m.group(1).strip().upper()
-            if len(code) >= 6 and code.lower() not in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'pionex']:
+            if len(code) >= 6 and not _is_invalid_passphrase(code):
                 passphrases.add(code)
 
     # 優先保留 8 字元標準密語
