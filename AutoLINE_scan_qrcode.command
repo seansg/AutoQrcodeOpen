@@ -1217,21 +1217,18 @@ def dismiss_system_dialogs():
     try:
         script = '''
         tell application "System Events"
-            set dismissedCount to 0
+            set resList to {}
             repeat with pName in {"UserNotificationCenter", "CoreServicesUIAgent", "SecurityAgent"}
                 if exists (process pName) then
                     tell process pName
                         repeat with w in (every window)
                             try
+                                set wTitle to (name of w)
                                 repeat with b in (every button of w)
                                     set bName to (name of b)
-                                    if bName is "允許" or bName is "Allow" then
+                                    if bName is "允許" or bName is "Allow" or bName is "好" or bName is "OK" then
                                         click b
-                                        set dismissedCount to dismissedCount + 1
-                                        exit repeat
-                                    else if bName is "好" or bName is "OK" then
-                                        click b
-                                        set dismissedCount to dismissedCount + 1
+                                        set end of resList to (pName & "|" & wTitle & "|" & bName)
                                         exit repeat
                                     end if
                                 end repeat
@@ -1240,7 +1237,7 @@ def dismiss_system_dialogs():
                     end tell
                 end if
             end repeat
-            return dismissedCount
+            return resList
         end tell
         '''
         result = subprocess.run(
@@ -1248,8 +1245,14 @@ def dismiss_system_dialogs():
             capture_output=True, text=True, timeout=5
         )
         out = result.stdout.strip()
-        if out and out.isdigit() and int(out) > 0:
-            logger.info(f"🛡️  已自動處理並關閉 {out} 個系統彈窗/授權對話框")
+        if out:
+            items = [item.strip() for item in out.split(",") if item.strip()]
+            for item in items:
+                parts = item.split("|")
+                pName = parts[0].strip() if len(parts) > 0 else "System"
+                wTitle = parts[1].strip() if len(parts) > 1 and parts[1].strip() else "系統提示"
+                bName = parts[2].strip() if len(parts) > 2 else "確認"
+                logger.info(f"🛡️  已自動處理系統彈窗: [{pName}] 「{wTitle}」（點擊「{bName}」）")
     except Exception:
         pass
 
