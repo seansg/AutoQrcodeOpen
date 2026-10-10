@@ -806,25 +806,24 @@ def extract_pionex_cards_in_frame(frame):
                     if cand.lower() not in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'pionex']:
                         card_tokens.add(cand)
 
-            def _score_pionex_token(t):
-                if len(t) != 8 or not re.match(r'^[A-Z0-9]{8}$', t):
+            def _score_pionex_candidate(cand, raw_set):
+                if len(cand) != 8 or not re.match(r'^[A-Z0-9]{8}$', cand):
                     return -100
-                score = 50
-                has_digit = bool(re.search(r'\d', t))
-                has_alpha = bool(re.search(r'[A-Z]', t))
-                if has_digit and has_alpha:
-                    score += 40
-                elif has_digit:
-                    score += 20
-                # 依字元特徵加分：第 6 碼常將 2 誤讀為 Z 或 I
-                if len(t) >= 6 and t[5] == '2':
+                score = 100
+                # 與原始 OCR 偵測之編輯距離（距離越近越可信）
+                if raw_set:
+                    min_dist = min(sum(c1 != c2 for c1, c2 in zip(cand, raw)) for raw in raw_set if len(raw) == len(cand))
+                    score -= min_dist * 20
+                # 派網代碼特徵：若原始 OCR 偵測出 Z，且候選碼為 Z，給予加分
+                any_raw_had_z = any(len(r) > 5 and r[5] == 'Z' for r in raw_set)
+                if any_raw_had_z and len(cand) > 5 and cand[5] == 'Z':
                     score += 15
-                # 第 2 碼常將 J 誤讀為 I
-                if len(t) >= 2 and t[1] == 'J':
-                    score += 15
+                # 第 2 碼（index 1）在小字體下 J 常被誤讀為 I，優先嘗試 J
+                if len(cand) >= 2 and cand[1] == 'J':
+                    score += 25
                 # 扣除容易被無中生有誤讀的 I、O
-                score -= t.count('I') * 10
-                score -= t.count('O') * 5
+                score -= cand.count('I') * 10
+                score -= cand.count('O') * 5
                 return score
 
             def _expand_and_rank_tokens(raw_tokens):
@@ -839,24 +838,30 @@ def extract_pionex_cards_in_frame(frame):
                     if chars[1] in ('I', 'J', 'U'):
                         p1_opts = ['J', 'U', 'I']
 
+                    # 第 4 碼 (index 3) 易混淆字元展開：I / U
+                    p3_opts = [chars[3]]
+                    if chars[3] in ('I', 'U'):
+                        p3_opts = ['U', 'I']
+
                     # 第 6 碼 (index 5) 易混淆字元展開：Z / 2 / I
                     p5_opts = [chars[5]]
                     if chars[5] in ('Z', '2', 'I'):
-                        p5_opts = ['2', 'Z']
+                        p5_opts = ['Z', '2', 'I']
 
                     for c1 in p1_opts:
-                        for c5 in p5_opts:
-                            cand = chars[0] + c1 + ''.join(chars[2:5]) + c5 + ''.join(chars[6:])
-                            all_cands.add(cand)
+                        for c3 in p3_opts:
+                            for c5 in p5_opts:
+                                cand = chars[0] + c1 + chars[2] + c3 + chars[4] + c5 + ''.join(chars[6:])
+                                all_cands.add(cand)
 
                     # 全域字元替換
-                    for a, b in [('Z', '2'), ('2', 'Z'), ('I', 'U'), ('U', 'I'), ('O', '0'), ('0', 'O'), ('8', 'B'), ('B', '8')]:
+                    for a, b in [('Z', '2'), ('2', 'Z'), ('I', 'U'), ('U', 'I'), ('I', 'J'), ('J', 'I'), ('O', '0'), ('0', 'O')]:
                         if a in tok:
                             all_cands.add(tok.replace(a, b))
 
                 # 過濾合法 8 碼英數並依可信度評分排序
                 valid = [t for t in all_cands if len(t) == 8 and re.match(r'^[A-Z0-9]{8}$', t)]
-                return sorted(valid, key=_score_pionex_token, reverse=True)
+                return sorted(valid, key=lambda c: _score_pionex_candidate(c, set(raw_tokens)), reverse=True)
 
             # 展開並評分所有候選密語
             ranked_card_tokens = _expand_and_rank_tokens(card_tokens)
