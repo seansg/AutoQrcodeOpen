@@ -200,6 +200,25 @@ logger.addHandler(console_handler)
 sys.stdout.reconfigure(line_buffering=True)
 sys.stderr.reconfigure(line_buffering=True)
 
+def clean_debug_screenshots(max_keep=20):
+    """清理過期的除錯截圖，保留最多 max_keep 張最新截圖，避免佔用磁碟空間"""
+    try:
+        debug_dir = os.path.join(script_dir, "debug_screenshots")
+        if not os.path.exists(debug_dir):
+            return
+        files = glob.glob(os.path.join(debug_dir, "*.png"))
+        if len(files) > max_keep:
+            files.sort(key=os.path.getmtime)
+            for f in files[:-max_keep]:
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+clean_debug_screenshots(20)
+
 _ZXING_AVAILABLE = False
 _PYZBAR_AVAILABLE = False
 
@@ -515,30 +534,6 @@ def _capture_window_via_screencapture(window_id):
                 pass
 
 
-def _capture_rect_via_screencapture(x, y, w, h):
-    """用 macOS screencapture -R 截取螢幕指定矩形區域"""
-    tmp_path = None
-    try:
-        fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="qrmon_rect_")
-        os.close(fd)
-        result = subprocess.run(
-            ["screencapture", "-x", f"-R{x},{y},{w},{h}", tmp_path],
-            capture_output=True, timeout=3,
-        )
-        if result.returncode != 0:
-            return None
-        return cv2.imread(tmp_path)
-    except Exception as e:
-        logger.debug(f"screencapture rect 例外: {e}")
-        return None
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-
-
 def _capture_window_by_id(window_id, bounds=None):
     """截取指定視窗（使用 screencapture -l 單一視窗截取，避開前景遮蔽與安全彈窗，保證只截取該視窗）"""
     try:
@@ -546,29 +541,6 @@ def _capture_window_by_id(window_id, bounds=None):
     except Exception as e:
         logger.debug(f"視窗截取失敗 (wid={window_id}): {e}")
     return None
-
-
-def _capture_window_by_id_fallback(window_id):
-    """當單一視窗截取失敗時，從全螢幕截圖裁切出目標視窗"""
-    try:
-        # 找到目標視窗的 bounds
-        options = Quartz.kCGWindowListOptionAll
-        window_list = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID)
-        bounds = None
-        for window in window_list:
-            if window.get("kCGWindowNumber", 0) == window_id:
-                bounds = window.get("kCGWindowBounds", {})
-                break
-        if not bounds:
-            return None
-
-        full_img, scale = _take_fullscreen()
-        if full_img is None:
-            return None
-
-        return _crop_window(full_img, bounds, scale)
-    except Exception:
-        return None
 
 
 # 掃描 QR code / 文字連結 / 密語的來源視窗（owner 名稱關鍵字）。
@@ -1223,130 +1195,6 @@ def dismiss_system_dialogs():
                 logger.info(f"🛡️  已自動處理系統彈窗: [{pName}] 「{wTitle}」（點擊「{bName}」）")
     except Exception:
         pass
-
-
-_login_banner_process = None
-
-
-def show_persistent_login_banner(title="Pionex 14 天登入已過期", message="Safari 登入態已失效，請重新登入！"):
-    """在螢幕右上角彈出常駐提示橫幅（不自動消失，直到手動點擊或登入成功）"""
-    global _login_banner_process
-    if _login_banner_process is not None and _login_banner_process.poll() is None:
-        return  # 已經在顯示中
-    
-    script = f"""
-import sys
-import subprocess
-from AppKit import (
-    NSApplication, NSPanel, NSTextField, NSButton,
-    NSColor, NSScreen, NSFont, NSVisualEffectView,
-    NSFloatingWindowLevel, NSBezelStyleRounded,
-    NSMakeRect, NSWindowStyleMaskBorderless, NSWindowCollectionBehaviorCanJoinAllSpaces,
-    NSVisualEffectMaterialHUDWindow, NSVisualEffectBlendingModeBehindWindow,
-    NSObject
-)
-
-app = NSApplication.sharedApplication()
-screen = NSScreen.mainScreen()
-screen_frame = screen.frame()
-w, h = 360, 90
-x = screen_frame.size.width - w - 20
-y = screen_frame.size.height - h - 35
-
-panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
-    NSMakeRect(x, y, w, h),
-    NSWindowStyleMaskBorderless,
-    2,
-    False
-)
-panel.setLevel_(NSFloatingWindowLevel)
-panel.setOpaque_(False)
-panel.setBackgroundColor_(NSColor.clearColor())
-panel.setHasShadow_(True)
-panel.setCollectionBehavior_(NSWindowCollectionBehaviorCanJoinAllSpaces)
-
-vfx = NSVisualEffectView.alloc().initWithFrame_(NSMakeRect(0, 0, w, h))
-vfx.setMaterial_(NSVisualEffectMaterialHUDWindow)
-vfx.setBlendingMode_(NSVisualEffectBlendingModeBehindWindow)
-vfx.setWantsLayer_(True)
-vfx.layer().setCornerRadius_(14.0)
-vfx.layer().setMasksToBounds_(True)
-
-icon = NSTextField.alloc().initWithFrame_(NSMakeRect(14, h - 48, 40, 36))
-icon.setStringValue_("⚠️")
-icon.setFont_(NSFont.systemFontOfSize_(26))
-icon.setBezeled_(False)
-icon.setDrawsBackground_(False)
-icon.setEditable_(False)
-icon.setSelectable_(False)
-vfx.addSubview_(icon)
-
-title_lbl = NSTextField.alloc().initWithFrame_(NSMakeRect(58, h - 34, 280, 22))
-title_lbl.setStringValue_("{title}")
-title_lbl.setFont_(NSFont.boldSystemFontOfSize_(14))
-title_lbl.setTextColor_(NSColor.whiteColor())
-title_lbl.setBezeled_(False)
-title_lbl.setDrawsBackground_(False)
-title_lbl.setEditable_(False)
-title_lbl.setSelectable_(False)
-vfx.addSubview_(title_lbl)
-
-msg_lbl = NSTextField.alloc().initWithFrame_(NSMakeRect(58, h - 56, 285, 20))
-msg_lbl.setStringValue_("{message}")
-msg_lbl.setFont_(NSFont.systemFontOfSize_(12))
-msg_lbl.setTextColor_(NSColor.colorWithWhite_alpha_(0.85, 1.0))
-msg_lbl.setBezeled_(False)
-msg_lbl.setDrawsBackground_(False)
-msg_lbl.setEditable_(False)
-msg_lbl.setSelectable_(False)
-vfx.addSubview_(msg_lbl)
-
-btn = NSButton.alloc().initWithFrame_(NSMakeRect(w - 145, 10, 130, 24))
-btn.setTitle_("前往 Safari 登入")
-btn.setBezelStyle_(NSBezelStyleRounded)
-
-class ButtonHandler(NSObject):
-    def action_(self, sender):
-        subprocess.run(["osascript", "-e", 'tell application "Safari" to activate'])
-        sys.exit(0)
-
-handler = ButtonHandler.alloc().init()
-btn.setTarget_(handler)
-btn.setAction_("action:")
-vfx.addSubview_(btn)
-
-close_btn = NSButton.alloc().initWithFrame_(NSMakeRect(w - 200, 10, 50, 24))
-close_btn.setTitle_("關閉")
-close_btn.setBezelStyle_(NSBezelStyleRounded)
-
-class CloseHandler(NSObject):
-    def action_(self, sender):
-        sys.exit(0)
-
-c_handler = CloseHandler.alloc().init()
-close_btn.setTarget_(c_handler)
-close_btn.setAction_("action:")
-vfx.addSubview_(close_btn)
-
-panel.contentView().addSubview_(vfx)
-panel.makeKeyAndOrderFront_(None)
-app.run()
-"""
-    try:
-        _login_banner_process = subprocess.Popen([sys.executable, "-c", script])
-    except Exception as e:
-        logger.debug(f"啟動常駐橫幅失敗: {e}")
-
-
-def dismiss_persistent_login_banner():
-    """關閉常駐登入提示橫幅（例如當登入成功時）"""
-    global _login_banner_process
-    if _login_banner_process is not None and _login_banner_process.poll() is None:
-        try:
-            _login_banner_process.terminate()
-            _login_banner_process = None
-        except Exception:
-            pass
 
 
 _notification_state_lock = threading.Lock()
@@ -2088,7 +1936,6 @@ def check_pionex_login_status(notify_on_success=True, bring_to_front_if_expired=
         is_logged_in = data.get('isUserLoggedIn', False)
         
         if is_logged_in:
-            dismiss_persistent_login_banner()
             logger.info("✅ [登入巡檢] Pionex 登入狀態正常（已完成登入）")
             # 立即發送一次心跳以更新 Token 活性
             send_pionex_heartbeat()
@@ -2110,8 +1957,6 @@ def check_pionex_login_status(notify_on_success=True, bring_to_front_if_expired=
                 'osascript', '-e',
                 'display notification "⚠️ Pionex 登入已過期或尚未登入！請在 Safari 完成登入" with title "Pionex 登入巡檢" sound name "Ping"'
             ], capture_output=True)
-            # 彈出常駐於右上角的提示橫幅（不自動消失）
-            show_persistent_login_banner()
             
             # 在 Safari 開啟登入頁面並提取 QR Code，發送一鍵登入按鈕卡片至 LINE / Telegram
             login_qr_url, raw_png_bytes = get_pionex_sign_qrcode_data()
@@ -2275,6 +2120,7 @@ def detect_qrcodes(frame, save_debug=False):
                 os.path.join(debug_dir, f"processed_{i}_{timestamp}.png"), processed
             )
         logger.info(f"   💾 已儲存調試影像至 {debug_dir}")
+        clean_debug_screenshots(20)
 
     return all_urls
 
@@ -2619,6 +2465,7 @@ def save_debug_screenshot(screenshot, label, template_path=None, match_pos=None)
         small = cv2.resize(annotated, (annotated.shape[1] // 2, annotated.shape[0] // 2))
         cv2.imwrite(out_path, small)
         logger.info(f"   💾 除錯截圖: {os.path.basename(out_path)}")
+        clean_debug_screenshots(20)
     except Exception as e:
         logger.debug(f"儲存除錯截圖失敗: {e}")
 
@@ -2663,7 +2510,6 @@ def _do_auto_click(target_url=""):
                 'osascript', '-e',
                 'display notification "⚠️ Pionex 登入已過期（滿14天）！請立即在 Safari 登入以領取紅包" with title "LINE 派網紅包" sound name "Ping"'
             ], capture_output=True)
-            show_persistent_login_banner()
             login_qr_url, raw_png_bytes = get_pionex_sign_qrcode_data()
             if login_qr_url:
                 send_line_login_card(login_qr_url, raw_png_bytes)
@@ -2920,10 +2766,6 @@ def start_monitor():
                         last_refresh_time = time.monotonic()
                         threading.Thread(target=activate_line_for_refresh, daemon=True).start()
 
-                # 每 5 秒於背景執行緒檢查系統對話框（避免阻塞主監控迴圈 2.6 秒）
-                if current_time - last_dismiss_time >= 5 and not _claiming_in_progress:
-                    last_dismiss_time = current_time
-                    threading.Thread(target=dismiss_system_dialogs, daemon=True).start()
 
                 frames = get_line_window_image()
                 if frames is not None:
