@@ -646,39 +646,6 @@ def _crop_window(full_screen, bounds, scale):
     return cropped if cropped.size > 0 else None
 
 
-def _capture_window_via_screencapture(window_id):
-    """用 macOS screencapture CLI 截取單一視窗。
-    走新版截圖服務，可截取其他桌面（Space）或被遮蔽的視窗。"""
-    tmp_path = None
-    try:
-        fd, tmp_path = tempfile.mkstemp(suffix=".png", prefix="qrmon_")
-        os.close(fd)
-        result = subprocess.run(
-            ["screencapture", "-x", "-l", str(window_id), tmp_path],
-            capture_output=True, timeout=3,
-        )
-        if result.returncode != 0:
-            logger.debug(f"screencapture 失敗 (wid={window_id}): {result.stderr.decode(errors='ignore').strip()}")
-            return None
-        return cv2.imread(tmp_path)  # 檔案不存在或無效時回傳 None
-    except Exception as e:
-        logger.debug(f"screencapture CLI 例外 (wid={window_id}): {e}")
-        return None
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-
-
-def _capture_window_by_id(window_id, bounds=None):
-    """截取指定視窗（使用 screencapture -l 單一視窗截取，避開前景遮蔽與安全彈窗，保證只截取該視窗）"""
-    try:
-        return _capture_window_via_screencapture(window_id)
-    except Exception as e:
-        logger.debug(f"視窗截取失敗 (wid={window_id}): {e}")
-    return None
 
 
 # 掃描 QR code / 文字連結 / 密語的來源視窗（owner 名稱關鍵字）。
@@ -688,19 +655,14 @@ if args.scan_dia:
     SCAN_WINDOW_OWNERS.append("Dia")
     logger.info("🔍 已啟用掃描 Dia 瀏覽器 QR code")
     
-_last_occluded_capture_time = {}
-_last_occluded_frames = {}
-
-
 def get_line_window_image():
-    """截取所有監控來源視窗畫面（只監控 LINE 聊天室視窗，並避開被前景其他應用程式遮蔽之區域）
+    """截取所有監控來源視窗畫面（只監控 LINE 聊天室視窗）
     回傳 list of (frame, window_id, bounds, name) 或 None"""
     try:
-        # 使用 OnScreenOnly 取得目前螢幕上所有可見視窗，順序由前景到背景 (z-order)
+        # 使用 OnScreenOnly 取得目前螢幕上所有可見視窗
         options = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
         window_list = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID)
 
-        front_window_rects = []
         raw_target_windows = []
 
         for window in window_list:
@@ -716,32 +678,15 @@ def get_line_window_image():
             bounds = window.get("kCGWindowBounds", {})
             w_px = int(bounds.get("Width", 0))
             h_px = int(bounds.get("Height", 0))
-            x_px = int(bounds.get("X", 0))
-            y_px = int(bounds.get("Y", 0))
 
             if w_px < 50 or h_px < 50:
                 continue
 
-            rect = (x_px, y_px, w_px, h_px)
             wid = window.get("kCGWindowNumber", 0)
             win_name = window.get("kCGWindowName", "").strip()
             is_target_owner = any(owner.lower() == target.lower() for target in SCAN_WINDOW_OWNERS)
 
             if is_target_owner and w_px >= 200 and h_px >= 200:
-                # 計算此目標視窗是否被排在其前面的任何其他視窗遮蔽（包括其他前景 LINE 視窗如主好友名單）
-                w_area = w_px * h_px
-                occluded_area = 0
-                for f_wid, f_owner, f_name, f_rect in front_window_rects:
-                    if f_wid == wid:
-                        continue
-                    ix = max(rect[0], f_rect[0])
-                    iy = max(rect[1], f_rect[1])
-                    iw = min(rect[0] + rect[2], f_rect[0] + f_rect[2]) - ix
-                    ih = min(rect[1] + rect[3], f_rect[1] + f_rect[3]) - iy
-                    if iw > 0 and ih > 0:
-                        occluded_area += (iw * ih)
-                occlusion_ratio = occluded_area / w_area if w_area > 0 else 0
-
                 display_name = f"{owner}: {win_name}" if win_name else f"{owner} 主視窗"
                 raw_target_windows.append({
                     "window_id": wid,
@@ -749,11 +694,7 @@ def get_line_window_image():
                     "win_name": win_name,
                     "owner": owner,
                     "bounds": bounds,
-                    "occlusion_ratio": occlusion_ratio,
                 })
-
-            # 無論是否為目標視窗，都加入前景列表以計算後續 z-order 更低之視窗是否被遮蔽
-            front_window_rects.append((wid, owner, win_name, rect))
 
         if not raw_target_windows:
             return None
@@ -771,38 +712,18 @@ def get_line_window_image():
             return None
 
         all_frames = []
-        # 高速截圖模式：優先使用原生 Quartz API 一次截取全螢幕並快速裁切各視窗（~60ms）
+        # 高速截圖模式：使用純原生 Quartz API 一次截取全螢幕並快速裁切各視窗（~30ms，零權限彈窗）
         full_img, scale = _take_fullscreen()
+        if full_img is None:
+            return None
 
         for window_info in line_windows:
             wid = window_info["window_id"]
             bounds = window_info["bounds"]
             name = window_info["name"]
-            is_occluded = window_info["occlusion_ratio"] > 0.05
-
-            if is_occluded:
-                # 視窗被其他應用程式（如 Safari、Terminal 等）遮蔽！
-                # 絕對不可從全螢幕裁切，否則會掃到覆蓋在上面的非 LINE 內容（例如 Safari 網頁文字）
-                # 改用 screencapture -l 直接單獨截取該視窗（節流至 1.2 秒一次，避免高頻調用觸發系統警報）
-                now_m = time.monotonic()
-                if now_m - _last_occluded_capture_time.get(wid, 0) >= 1.2:
-                    frame = _capture_window_by_id(wid)
-                    if frame is not None:
-                        _last_occluded_frames[wid] = frame
-                        _last_occluded_capture_time[wid] = now_m
-                        all_frames.append((frame, wid, bounds, name))
-                elif wid in _last_occluded_frames:
-                    all_frames.append((_last_occluded_frames[wid], wid, bounds, name))
-            else:
-                # 未被遮蔽：直接從全螢幕高速裁切
-                if full_img is not None:
-                    cropped = _crop_window(full_img, bounds, scale)
-                    if cropped is not None:
-                        all_frames.append((cropped, wid, bounds, name))
-                else:
-                    frame = _capture_window_by_id(wid)
-                    if frame is not None:
-                        all_frames.append((frame, wid, bounds, name))
+            cropped = _crop_window(full_img, bounds, scale)
+            if cropped is not None:
+                all_frames.append((cropped, wid, bounds, name))
 
         return all_frames if all_frames else None
 
