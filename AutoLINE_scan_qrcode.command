@@ -1759,7 +1759,8 @@ def send_felisa_telegram_notification(text, raw_png_bytes=None):
 
 def find_reply_separator_line(frame, y_min, y_max, min_x=None):
     """
-    偵測 LINE 對話氣泡中「引用回覆」的橫向分隔線 (通常為 1~2px 實心灰色分隔線，BGR 約 [221, 221, 221])。
+    偵測 LINE 對話氣泡中「引用回覆」的橫向分隔線。
+    特徵：整行顏色極度平整 (std < 3.0)、灰階通道一致 (diff <= 4)，且明顯深於氣泡背景 (上下明度落差 >= 10)。
     回傳分隔線的最底部 y 座標，若無則回傳 None。
     """
     if frame is None:
@@ -1768,13 +1769,13 @@ def find_reply_separator_line(frame, y_min, y_max, min_x=None):
         fh, fw = frame.shape[:2]
         y_min = max(0, int(y_min))
         y_max = min(fh, int(y_max))
-        if y_max <= y_min:
+        if y_max - y_min < 15:
             return None
 
         # 估算氣泡內橫向取樣區間 (避開氣泡圓角邊界與右側多餘區域)
         if min_x is not None and min_x > 0:
             x1 = max(10, int(min_x) + 15)
-            x2 = min(fw - 10, x1 + 130)
+            x2 = min(fw - 10, x1 + 120)
         else:
             x1 = int(0.18 * fw)
             x2 = min(fw - 10, int(0.38 * fw))
@@ -1783,7 +1784,7 @@ def find_reply_separator_line(frame, y_min, y_max, min_x=None):
             return None
 
         last_line_y = None
-        for y in range(y_min, y_max):
+        for y in range(y_min + 3, y_max - 3):
             row = frame[y, x1:x2]
             # 1. 檢查整行顏色標準差極低 (平整實線)
             if np.std(row) < 3.0:
@@ -1791,9 +1792,11 @@ def find_reply_separator_line(frame, y_min, y_max, min_x=None):
                 diff = np.max(np.abs(row[:, 0].astype(int) - row[:, 1].astype(int))) + \
                        np.max(np.abs(row[:, 1].astype(int) - row[:, 2].astype(int)))
                 if diff <= 4:
-                    # 3. 檢查灰色明度 (實體視窗 BGR 約為 221，容許區間 205 ~ 235)
-                    mean_val = np.mean(row)
-                    if 205 <= mean_val <= 235:
+                    m = np.mean(row)
+                    m_above = np.mean(frame[y - 3, x1:x2])
+                    m_below = np.mean(frame[y + 3, x1:x2])
+                    # 3. 分隔線必須比相鄰的氣泡背景明顯深色 (明度對比 >= 10，避免將純色氣泡背景誤判為分隔線)
+                    if m_above - m >= 10 and m_below - m >= 10:
                         last_line_y = y
             elif last_line_y is not None:
                 # 已找到分隔線且已跨過該線，直接結束搜尋
@@ -1808,7 +1811,7 @@ def find_reply_separator_line(frame, y_min, y_max, min_x=None):
 def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利社—交流群"):
     """
     針對熊熊福利社聊天室視窗，深度解析 LINE 對話氣泡結構：
-    1. 透過 Vision OCR 精準定位發言者抬頭 Felisa (x <= 0.16，排除引用回覆卡片與 @felisa 內縮行)
+    1. 透過 Vision OCR 精準定位發言者抬頭 Felisa (動態對齊左側起始欄，排除引用卡片與 @felisa 內縮行)
     2. 識別目標發言者底下的所有訊息區塊，嚴格過濾時間戳記 (下午 7:17, 10:20 等)、已讀標記、浮動工具列
     3. 自動偵測「引用回覆」橫向分隔線，剔除分隔線上方之歷史引用內容與被引用者抬頭，僅傳送分隔線下方 Felisa 真實回覆
     4. 嚴格依據對話氣泡垂直間距與邊界組合完整訊息，杜絕跨發言者誤收與圖片迴圈重複廣播
@@ -1863,6 +1866,10 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
 
         items.sort(key=lambda it: it["y"])
 
+        # 動態測定聊天室發言者抬頭的基準左側欄座標 (自動適應是否包含視窗陰影或縮放)
+        left_x_candidates = [it["x"] for it in items if "felisa" in it["text"].lower() and it["rel_x"] < 0.40]
+        base_x = min(left_x_candidates) if left_x_candidates else int(0.14 * fw)
+
         def _is_chat_noise(t, rx):
             t_clean = t.strip()
             # 1. 任何形式的時間戳記 (下午 10:25, 上午 7:13, 10:20, 下午8:5, 12:34 等)
@@ -1888,9 +1895,16 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
             t = it["text"].strip()
             rx, ry = it["rel_x"], it["rel_y"]
             # 視窗頂部標題列與底部輸入列不屬於對話訊息區間
-            if rx > 0.16 or ry < 0.06 or ry > 0.92:
+            if rx > 0.45 or ry < 0.06 or ry > 0.92:
                 return False
-            if len(t) > 25 or t.startswith("@") or t.startswith("＠"):
+            # 發言者姓名抬頭必定對齊聊天室左側基準線 (base_x +/- 12px，排除氣泡內文與引用內縮)
+            if abs(it["x"] - base_x) > 12:
+                return False
+            if len(t) < 2 or len(t) > 25:
+                return False
+            if re.match(r'^\d+$', t):
+                return False
+            if t.startswith("@") or t.startswith("＠"):
                 return False
             if any(k in t for k in ['回覆', '引用', 'reply', 'quote', '以「', '記事本', '嗨大家', '下午', '上午', '已讀', '已收回']):
                 return False
