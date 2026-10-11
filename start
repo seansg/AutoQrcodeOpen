@@ -45,11 +45,21 @@ REPLAYD_PLIST="$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCapt
 if [ -f "$REPLAYD_PLIST" ]; then
     killall -9 replayd 2>/dev/null || true
     REPLAYD_DOMAIN="$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals"
-    PYTHON_BIN="/Users/sean/.asdf/installs/python/3.11.0/bin/python3.11"
-    for P in "$PYTHON_BIN" "${PYTHON_BIN%.11}"; do
+    TARGETS=(
+        "/Users/sean/.asdf/installs/python/3.11.0/bin/python3.11"
+        "/Users/sean/.asdf/installs/python/3.11.0/bin/python3"
+        "/Users/sean/.asdf/shims/python3"
+        "/Users/sean/.asdf/shims/python"
+        "python.exe"
+        "org.python.python"
+    )
+    for P in "${TARGETS[@]}"; do
         defaults write "$REPLAYD_DOMAIN" "$P" -dict \
+            kScreenCaptureAlertableUsageCount -int 0 \
             kScreenCaptureApprovalLastAlerted -date "2099-01-01 00:00:00 +0000" \
-            kScreenCaptureApprovalLastUsed -date "2099-01-01 00:00:00 +0000" 2>/dev/null
+            kScreenCaptureApprovalLastUsed -date "2099-01-01 00:00:00 +0000" \
+            kScreenCapturePrivacyHintDate -date "2099-01-01 00:00:00 +0000" \
+            kScreenCapturePrivacyHintPolicy -int 7776000 2>/dev/null
     done
     killall -u "$USER" cfprefsd 2>/dev/null || true
 fi

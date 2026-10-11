@@ -246,7 +246,7 @@ def clean_debug_screenshots(max_keep=20):
 clean_debug_screenshots(20)
 
 def extend_screencapture_approval():
-    """自動將 macOS 15 Sequoia 螢幕錄製免確認日期展延至 2099 年，並觸發 replayd/cfprefsd 重載"""
+    """自動將 macOS 15 Sequoia 螢幕錄製免確認日期展延至 2099 年，並同步 5 項完整核心鍵值"""
     try:
         replayd_plist = os.path.expanduser("~/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist")
         if not os.path.exists(replayd_plist):
@@ -256,19 +256,22 @@ def extend_screencapture_approval():
         targets = list(dict.fromkeys([
             py_bin,
             os.path.realpath(py_bin),
-            py_bin.replace(".11", "") if ".11" in py_bin else py_bin + ".11"
+            py_bin.replace(".11", "") if ".11" in py_bin else py_bin + ".11",
+            "/Users/sean/.asdf/shims/python3",
+            "/Users/sean/.asdf/shims/python",
+            "python.exe",
+            "org.python.python"
         ]))
         replayd_domain = os.path.expanduser("~/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals")
-        subprocess.run(["killall", "-9", "replayd"], capture_output=True, timeout=2)
         for p in targets:
             subprocess.run([
                 "defaults", "write", replayd_domain, p, "-dict",
+                "kScreenCaptureAlertableUsageCount", "-int", "0",
                 "kScreenCaptureApprovalLastAlerted", "-date", future_date,
-                "kScreenCaptureApprovalLastUsed", "-date", future_date
+                "kScreenCaptureApprovalLastUsed", "-date", future_date,
+                "kScreenCapturePrivacyHintDate", "-date", future_date,
+                "kScreenCapturePrivacyHintPolicy", "-int", "7776000"
             ], capture_output=True, timeout=2)
-        user_name = os.environ.get("USER", "")
-        if user_name:
-            subprocess.run(["killall", "-u", user_name, "cfprefsd"], capture_output=True, timeout=2)
     except Exception:
         pass
 
@@ -315,13 +318,13 @@ def _silently_dismiss_sequoia_dialog():
 
 
 def _start_dismiss_daemon():
-    """在背景常駐持續靜默檢查，一旦有權限彈窗即刻自動點擊『允許』，並定期刷新免提示狀態"""
+    """在背景常駐持續靜默檢查，一旦有權限彈窗即刻自動點擊『允許』，並定期維護免提示狀態"""
     def _loop():
         count = 0
         while True:
             _silently_dismiss_sequoia_dialog()
             count += 1
-            if count >= 1800:  # 每半小時主動展延一次免確認日期
+            if count >= 3600:  # 每小時維護重設一次計數，不殺死 replayd 避免引起重連彈窗
                 extend_screencapture_approval()
                 count = 0
             time.sleep(1.0)
@@ -3670,7 +3673,7 @@ def start_monitor():
                     )
                     break
 
-            time.sleep(0.1)
+            time.sleep(0.2)
     except KeyboardInterrupt:
         logger.info("\n🛑 監控已停止。")
         logger.info(f"📊 總共處理了 {len(processed_urls)} 個 QR codes")
