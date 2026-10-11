@@ -1819,6 +1819,128 @@ def find_reply_separator_line(frame, y_min, y_max, min_x=None):
         return None
 
 
+def get_image_dhash(img, hash_size=8):
+    """計算圖片的差異感知雜湊 (dHash)，用於比對圖片相似度與去重"""
+    if img is None or img.size == 0:
+        return 0
+    try:
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        resized = cv2.resize(gray, (hash_size + 1, hash_size), interpolation=cv2.INTER_AREA)
+        diff = resized[:, 1:] > resized[:, :-1]
+        return int(''.join(['1' if v else '0' for v in diff.flatten()]), 2)
+    except Exception:
+        return 0
+
+
+def is_felisa_image_duplicate(crop):
+    """檢查圖片是否已推播過（Hamming 距離 <= 5 視為相同圖片）"""
+    global _FELISA_PROCESSED_IMAGES
+    if crop is None or crop.size == 0:
+        return True
+    chash = get_image_dhash(crop)
+    if chash == 0:
+        return True
+    for old_h_str in _FELISA_PROCESSED_IMAGES:
+        try:
+            old_h = int(old_h_str, 16)
+            dist = bin(chash ^ old_h).count("1")
+            if dist <= 5:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def record_felisa_image_processed(crop):
+    """記錄已成功推播的 Felisa 圖片雜湊"""
+    global _FELISA_PROCESSED_IMAGES
+    if crop is None or crop.size == 0:
+        return
+    chash = get_image_dhash(crop)
+    if chash != 0:
+        _FELISA_PROCESSED_IMAGES.add(hex(chash))
+        _save_felisa_state()
+
+
+def is_red_packet_image(crop):
+    """檢查圖片是否為紅包（包含 Pionex 紅包 QR Code 或紅包連結/密語）"""
+    if crop is None or crop.size == 0:
+        return False
+    try:
+        urls = detect_qrcodes(crop)
+        for u in urls:
+            u_lower = str(u).lower()
+            if any(k in u_lower for k in ["redpacket", "pionex", "bonus_task"]):
+                return True
+    except Exception:
+        pass
+    try:
+        txts = detect_text_links(crop)
+        for u in txts:
+            u_lower = str(u).lower()
+            if any(k in u_lower for k in ["redpacket", "pionex", "bonus_task"]):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def crop_line_image_card(frame, sender_item, tb_item, time_item=None):
+    """
+    從 LINE 對話視窗中精準裁切發言者傳送之圖片卡片。
+    以發言者抬頭底部為頂界、工具列 (另存新檔/傳送至Keep) 頂部為底界，
+    並透過垂直邊界明度/色彩階梯自動偵測左右邊界，剔除多餘背景。
+    """
+    if frame is None or tb_item is None or sender_item is None:
+        return None
+    try:
+        fh, fw = frame.shape[:2]
+        y_top = sender_item['y'] + sender_item['h'] + 3
+        y_bottom = tb_item['y'] - 2
+        if y_bottom - y_top < 30:
+            return None
+
+        tb_x = tb_item['x']
+        mid_y1 = y_top + int(0.2 * (y_bottom - y_top))
+        mid_y2 = y_bottom - int(0.2 * (y_bottom - y_top))
+        if mid_y2 <= mid_y1:
+            mid_y1, mid_y2 = y_top, y_bottom
+        band = frame[mid_y1:mid_y2, :]
+
+        # 1. 偵測左側邊界（在工具列左側 +/- 30px 範圍內尋找最大色彩階梯）
+        search_left_min = max(0, tb_x - 30)
+        search_left_max = min(fw - 20, tb_x + 30)
+        best_left_x = tb_x
+        max_left_diff = 0
+        for x in range(search_left_min, search_left_max):
+            diff = np.mean(np.abs(band[:, x].astype(float) - band[:, x + 1].astype(float)))
+            if diff > max_left_diff:
+                max_left_diff = diff
+                best_left_x = x
+
+        # 2. 偵測右側邊界（從左邊界往右搜尋至螢幕約 80% 或時間戳記左側）
+        search_right_min = best_left_x + 80
+        search_right_max = min(fw - 20, best_left_x + int(0.75 * fw))
+        if time_item and time_item.get('x', 0) > search_right_min:
+            search_right_max = min(search_right_max, time_item['x'] + 5)
+
+        best_right_x = min(fw - 10, best_left_x + 350)
+        max_right_diff = 0
+        for x in range(search_right_min, search_right_max):
+            diff = np.mean(np.abs(band[:, x].astype(float) - band[:, x + 1].astype(float)))
+            if diff > max_right_diff:
+                max_right_diff = diff
+                best_right_x = x
+
+        crop = frame[y_top:y_bottom, best_left_x:best_right_x + 1]
+        if crop.shape[0] < 30 or crop.shape[1] < 30:
+            return None
+        return crop
+    except Exception as e:
+        logger.debug(f"裁切圖片卡片例外: {e}")
+        return None
+
+
 def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利社—交流群"):
     """
     針對熊熊福利社聊天室視窗，深度解析 LINE 對話氣泡結構：
@@ -1919,7 +2041,7 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                 return False
             if t.startswith("@") or t.startswith("＠"):
                 return False
-            if any(k in t for k in ['回覆', '引用', 'reply', 'quote', '以「', '記事本', '嗨大家', '下午', '上午', '已讀', '已收回']):
+            if any(k in t for k in ['回覆', '引用', 'reply', 'quote', '以「', '記事本', '嗨大家', '下午', '上午', '已讀', '已收回', '另存新檔', '儲存', '分享', 'Keep', '筆記']):
                 return False
             return True
 
@@ -1937,27 +2059,61 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
             sender_y = sender_item["y"]
             prev_y = sender_y
             candidate_items = []
+            tb_item = None
+            time_item = None
 
             for j in range(sender_idx + 1, len(items)):
                 it = items[j]
-                # 垂直超出合理對話長度 (最多 35% 高度) 視為結束
-                if it["y"] - sender_y > int(0.35 * fh):
+                # 垂直超出合理對話長度 (最多 45% 高度) 視為結束
+                if it["y"] - sender_y > int(0.45 * fh):
                     break
                 # 若遇到下一個使用者的姓名抬頭，代表當前發言回合結束
                 if _is_sender_header(it):
                     break
-                # 若與上一行垂直間隔超過 100px，代表跨越到不同訊息區塊，回合結束
-                gap = it["y"] - prev_y
-                if gap > 100:
-                    break
-                prev_y = it["y"]
+
+                clean_t = it["text"].strip()
+                # 檢查是否為圖片工具列（另存新檔、傳送至Keep等）
+                if any(k in clean_t for k in ['另存新檔', '傳送至Keep', 'Keep筆記', 'Keep筆言', 'Keep筆']) or \
+                   ('儲存' in clean_t and any(k in clean_t for k in ['分享', '筆記', '新檔'])):
+                    tb_item = it
+
+                # 檢查時間戳記
+                if re.search(r'(?:上午|下午|\bAM\b|\bPM\b)\s*\d{1,2}[:：]?\d{0,2}', clean_t, re.IGNORECASE):
+                    time_item = it
 
                 # 遇到雜訊、時間戳記、已讀、工具列等，跳過
                 if _is_chat_noise(it["text"], it["rel_x"]):
                     continue
 
-                candidate_items.append(it)
+                # 若與上一行垂直間隔超過 100px，代表跨越到不同訊息區塊（僅限純文字氣泡）
+                gap = it["y"] - prev_y
+                if gap <= 100:
+                    prev_y = it["y"]
+                    candidate_items.append(it)
 
+            # ── 1. 圖片處理：如果是圖片，除非是紅包，不然就直接截圖傳給我 ──
+            if tb_item is not None:
+                crop = crop_line_image_card(frame, sender_item, tb_item, time_item=time_item)
+                if crop is not None:
+                    # 檢查是否為紅包（大樹熊金光頭像或包含 Pionex 紅包 QR Code / 連結）
+                    if is_red_packet_image(crop):
+                        logger.info("🧧 [Felisa 圖片] 偵測到紅包圖片/QR Code，交由紅包自動領取流程處理")
+                        continue
+
+                    # 非紅包圖片：直接截圖傳給我
+                    if is_felisa_image_duplicate(crop):
+                        continue
+
+                    ok, png_buf = cv2.imencode(".png", crop)
+                    if ok:
+                        caption = "📢 【熊熊福利社】Felisa 傳送了圖片："
+                        logger.info("🖼️  [Felisa 圖片] 偵測到非紅包圖片，已截圖直傳 Telegram")
+                        send_felisa_telegram_notification(caption, raw_png_bytes=png_buf.tobytes())
+                        record_felisa_image_processed(crop)
+                        # 圖片已截圖直傳，跳過後續將圖片 OCR 內容發送為文字氣泡
+                        continue
+
+            # ── 2. 文字氣泡處理 ──
             if not candidate_items:
                 continue
 
