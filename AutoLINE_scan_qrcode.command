@@ -2087,11 +2087,16 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                 if _is_chat_noise(it["text"], it["rel_x"]):
                     continue
 
-                # 若與上一行垂直間隔超過 100px，代表跨越到不同訊息區塊（僅限純文字氣泡）
+                # 若已經遇到時間戳記（位於對話氣泡右下角），後續超過該時間戳記垂直位置之文字必屬於下一則發言
+                if time_item and it["y"] > time_item["y"] + 20:
+                    break
+
+                # 若與上一行垂直間隔超過 50px，代表跨越到不同訊息氣泡，結束當前氣泡收集
                 gap = it["y"] - prev_y
-                if gap <= 100:
-                    prev_y = it["y"]
-                    candidate_items.append(it)
+                if gap > 50:
+                    break
+                prev_y = it["y"]
+                candidate_items.append(it)
 
             # ── 1. 圖片處理：如果是圖片，除非是紅包，不然就直接截圖傳給我 ──
             if tb_item is not None:
@@ -2144,6 +2149,13 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
 
             bubble_text = "\n".join(turn_lines).strip()
             clean_content = re.sub(r'[^\w\u4e00-\u9fa5]', '', bubble_text.lower())
+
+            # 杜絕將合約截圖誤當作純文字氣泡發送（如 BTC/USDT、投資額、保證金、止盈止損、收益率等）
+            chart_keywords = ['btciusdt', 'usdt本位', '簡易合約', '收益率', '投資額', '保證金', '止盈', '止損', '強平價', '閃電平倉', '平倉', '持倉均價', '最新價格', '未實現盈虧']
+            if any(k in clean_content for k in chart_keywords):
+                logger.debug(f"跳過合約截圖之 OCR 純文字雜訊: {bubble_text[:30]}...")
+                continue
+
             # 訊息有效性檢查：單字需為有效回覆意向詞（如 1, 2, +1, 好, 收, ok 等），避免零散雜字誤報
             valid_single_char = {
                 '1', '2', '3', '0', '+1', '-1',
