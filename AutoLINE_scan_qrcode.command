@@ -246,41 +246,58 @@ def clean_debug_screenshots(max_keep=20):
 clean_debug_screenshots(20)
 
 def extend_screencapture_approval():
-    """永久展延 macOS Sequoia 螢幕擷取權限到 2099 年，杜絕『略過私密視窗選擇器』週期性彈窗"""
+    """自動將 macOS 15 Sequoia 螢幕錄製免確認日期展延至 2099 年，並觸發 replayd/cfprefsd 重載"""
     try:
         replayd_plist = os.path.expanduser("~/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist")
         if not os.path.exists(replayd_plist):
             return
+        future_date = "2099-01-01 00:00:00 +0000"
         py_bin = sys.executable
-        future_date = "2099-01-01T00:00:00Z"
-        targets = list(dict.fromkeys([py_bin, os.path.realpath(py_bin)]))
+        targets = list(dict.fromkeys([
+            py_bin,
+            os.path.realpath(py_bin),
+            py_bin.replace(".11", "") if ".11" in py_bin else py_bin + ".11"
+        ]))
+        replayd_domain = os.path.expanduser("~/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals")
+        subprocess.run(["killall", "-9", "replayd"], capture_output=True, timeout=2)
         for p in targets:
             subprocess.run([
-                "defaults", "write", replayd_plist, p, "-dict",
+                "defaults", "write", replayd_domain, p, "-dict",
                 "kScreenCaptureApprovalLastAlerted", "-date", future_date,
-                "kScreenCaptureApprovalLastUsed", "-date", future_date,
-                "kScreenCapturePrivacyHintDate", "-date", future_date,
-                "kScreenCaptureAlertableUsageCount", "-int", "0",
-                "kScreenCapturePrivacyHintPolicy", "-int", "7776000"
+                "kScreenCaptureApprovalLastUsed", "-date", future_date
             ], capture_output=True, timeout=2)
-        subprocess.run(["killall", "replayd"], capture_output=True, timeout=2)
+        user_name = os.environ.get("USER", "")
+        if user_name:
+            subprocess.run(["killall", "-u", user_name, "cfprefsd"], capture_output=True, timeout=2)
     except Exception:
         pass
 
 
 def _silently_dismiss_sequoia_dialog():
-    """在背景極速靜默點擊 macOS Sequoia 畫面存取確認彈窗（零干擾、無嘈雜日誌）"""
+    """在背景極速靜默點擊 macOS Sequoia 畫面存取確認彈窗（包含『允許一個月』/『繼續允許』等，零干擾）"""
     try:
         subprocess.run([
             'osascript', '-e', '''
             tell application "System Events"
-                repeat with procName in {"CoreServicesUIAgent", "UserNotificationCenter"}
-                    if exists (process procName) then
-                        tell process procName
+                set targetProcs to {"CoreServicesUIAgent", "UserNotificationCenter", "NotificationCenter"}
+                repeat with pName in targetProcs
+                    if exists (process pName) then
+                        tell process pName
                             repeat with w in (every window)
                                 try
-                                    repeat with b in (every button of w)
-                                        if (name of b is "允許" or name of b is "Allow") then
+                                    set btnList to {}
+                                    try
+                                        set btnList to btnList & (every button of w)
+                                    end try
+                                    try
+                                        set btnList to btnList & (every button of every sheet of w)
+                                    end try
+                                    try
+                                        set btnList to btnList & (every button of every group of w)
+                                    end try
+                                    repeat with b in btnList
+                                        set bName to (name of b as string)
+                                        if (bName contains "允許" or bName contains "Allow" or bName contains "保留" or bName contains "Keep") then
                                             click b
                                             exit repeat
                                         end if
@@ -298,10 +315,15 @@ def _silently_dismiss_sequoia_dialog():
 
 
 def _start_dismiss_daemon():
-    """在背景常駐持續靜默檢查，一旦有權限彈窗即刻自動點擊『允許』，徹底消除畫面干擾"""
+    """在背景常駐持續靜默檢查，一旦有權限彈窗即刻自動點擊『允許』，並定期刷新免提示狀態"""
     def _loop():
+        count = 0
         while True:
             _silently_dismiss_sequoia_dialog()
+            count += 1
+            if count >= 1800:  # 每半小時主動展延一次免確認日期
+                extend_screencapture_approval()
+                count = 0
             time.sleep(1.0)
     threading.Thread(target=_loop, daemon=True).start()
 
