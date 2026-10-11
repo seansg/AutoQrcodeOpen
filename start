@@ -52,6 +52,7 @@ if [ -f "$REPLAYD_PLIST" ]; then
             kScreenCaptureAlertableUsageCount -int 0 \
             kScreenCapturePrivacyHintPolicy -int 7776000 2>/dev/null
     done
+    killall replayd 2>/dev/null
 fi
 
 launchctl load "$PLIST"

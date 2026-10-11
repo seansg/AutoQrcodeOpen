@@ -263,6 +263,7 @@ def extend_screencapture_approval():
                 "kScreenCaptureAlertableUsageCount", "-int", "0",
                 "kScreenCapturePrivacyHintPolicy", "-int", "7776000"
             ], capture_output=True, timeout=2)
+        subprocess.run(["killall", "replayd"], capture_output=True, timeout=2)
     except Exception:
         pass
 
@@ -273,21 +274,22 @@ def _silently_dismiss_sequoia_dialog():
         subprocess.run([
             'osascript', '-e', '''
             tell application "System Events"
-                if exists (process "UserNotificationCenter") then
-                    tell process "UserNotificationCenter"
-                        set winList to every window
-                        repeat with w in winList
-                            try
-                                repeat with b in (every button of w)
-                                    if (name of b is "允許" or name of b is "Allow") then
-                                        click b
-                                        exit repeat
-                                    end if
-                                end repeat
-                            end try
-                        end repeat
-                    end tell
-                end if
+                repeat with procName in {"CoreServicesUIAgent", "UserNotificationCenter"}
+                    if exists (process procName) then
+                        tell process procName
+                            repeat with w in (every window)
+                                try
+                                    repeat with b in (every button of w)
+                                        if (name of b is "允許" or name of b is "Allow") then
+                                            click b
+                                            exit repeat
+                                        end if
+                                    end repeat
+                                end try
+                            end repeat
+                        end tell
+                    end if
+                end repeat
             end tell
             '''
         ], capture_output=True, timeout=2)
