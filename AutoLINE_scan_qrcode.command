@@ -673,7 +673,7 @@ def get_line_window_image():
         options = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
         window_list = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID)
 
-        front_non_target_rects = []
+        front_window_rects = []
         raw_target_windows = []
 
         for window in window_list:
@@ -696,37 +696,37 @@ def get_line_window_image():
                 continue
 
             rect = (x_px, y_px, w_px, h_px)
+            wid = window.get("kCGWindowNumber", 0)
+            win_name = window.get("kCGWindowName", "").strip()
             is_target_owner = any(owner.lower() == target.lower() for target in SCAN_WINDOW_OWNERS)
 
-            if not is_target_owner:
-                # 記錄此前景非目標視窗的位置與大小（用以判斷後續 LINE 視窗是否被遮蔽）
-                front_non_target_rects.append((owner, window.get("kCGWindowName", ""), rect))
-            else:
-                # 掃描有效聊天視窗（門檻 200px 確保不漏任何縮小視窗）
-                if w_px >= 200 and h_px >= 200:
-                    win_name = window.get("kCGWindowName", "").strip()
+            if is_target_owner and w_px >= 200 and h_px >= 200:
+                # 計算此目標視窗是否被排在其前面的任何其他視窗遮蔽（包括其他前景 LINE 視窗如主好友名單）
+                w_area = w_px * h_px
+                occluded_area = 0
+                for f_wid, f_owner, f_name, f_rect in front_window_rects:
+                    if f_wid == wid:
+                        continue
+                    ix = max(rect[0], f_rect[0])
+                    iy = max(rect[1], f_rect[1])
+                    iw = min(rect[0] + rect[2], f_rect[0] + f_rect[2]) - ix
+                    ih = min(rect[1] + rect[3], f_rect[1] + f_rect[3]) - iy
+                    if iw > 0 and ih > 0:
+                        occluded_area += (iw * ih)
+                occlusion_ratio = occluded_area / w_area if w_area > 0 else 0
 
-                    # 計算此目標視窗是否被前景其他非目標應用程式遮蔽
-                    w_area = w_px * h_px
-                    occluded_area = 0
-                    for _, _, f_rect in front_non_target_rects:
-                        ix = max(rect[0], f_rect[0])
-                        iy = max(rect[1], f_rect[1])
-                        iw = min(rect[0] + rect[2], f_rect[0] + f_rect[2]) - ix
-                        ih = min(rect[1] + rect[3], f_rect[1] + f_rect[3]) - iy
-                        if iw > 0 and ih > 0:
-                            occluded_area += (iw * ih)
-                    occlusion_ratio = occluded_area / w_area if w_area > 0 else 0
+                display_name = f"{owner}: {win_name}" if win_name else f"{owner} 主視窗"
+                raw_target_windows.append({
+                    "window_id": wid,
+                    "name": display_name,
+                    "win_name": win_name,
+                    "owner": owner,
+                    "bounds": bounds,
+                    "occlusion_ratio": occlusion_ratio,
+                })
 
-                    display_name = f"{owner}: {win_name}" if win_name else f"{owner} 主視窗"
-                    raw_target_windows.append({
-                        "window_id": window.get("kCGWindowNumber", 0),
-                        "name": display_name,
-                        "win_name": win_name,
-                        "owner": owner,
-                        "bounds": bounds,
-                        "occlusion_ratio": occlusion_ratio,
-                    })
+            # 無論是否為目標視窗，都加入前景列表以計算後續 z-order 更低之視窗是否被遮蔽
+            front_window_rects.append((wid, owner, win_name, rect))
 
         if not raw_target_windows:
             return None
@@ -1666,19 +1666,30 @@ _load_felisa_state()
 
 
 def is_target_felisa_window(window_name):
-    """檢查是否為目標群組視窗（熊熊福利社）"""
+    """檢查是否為目標群組視窗（熊熊福利社—交流群）"""
     w = (window_name or "").lower()
-    return "熊熊" in w or "福利社" in w
+    if not w or w.strip() == "line" or "主視窗" in w:
+        return False
+    # 嚴格排除其他非目標視窗（如分析規劃群、主好友清單等）
+    if "規劃" in w or "分析" in w:
+        return False
+    return ("熊熊" in w or "福利社" in w) and ("交流" in w or "群" in w)
 
 
 def is_felisa_sender_name(text):
-    """精準判定 OCR 辨識出的文字是否為目標發言者 Felisa（排除提及 @felisa、引用回覆、公告等）"""
+    """精準判定 OCR 辨識出的文字是否為目標發言者 Felisa（排除提及 @felisa、引用回覆、公告、預覽字串等）"""
     t = (text or "").strip().lower()
     if t.startswith("@") or t.startswith("＠"):
         return False
-    if any(k in t for k in ["回覆", "引用", "reply", "quote", "以「", "加入", "退出", "記事本", "公告", "置頂"]):
+    if any(k in t for k in ["回覆", "引用", "reply", "quote", "以「", "加入", "退出", "記事本", "公告", "置頂", "傳送", "分享", "通話", "未接"]):
         return False
     clean = re.sub(r'[^a-zA-Z0-9\u4e00-\u9fa5]', '', t)
+    # 排除聊天列表或系統預覽字串如 "felisa傳送了圖片"
+    if any(k in clean for k in ["傳送了", "傳送", "已傳送", "分享了", "相片", "圖片", "貼圖", "影片", "語音"]):
+        return False
+    # 發言者抬頭 Felisa 字數通常為 6~10 字元
+    if len(clean) > 12:
+        return False
     return "felisa" in clean or (len(clean) >= 4 and ("felis" in clean or "elisa" in clean))
 
 
@@ -1872,13 +1883,15 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
 
         def _is_chat_noise(t, rx):
             t_clean = t.strip()
-            # 1. 任何形式的時間戳記 (下午 10:25, 上午 7:13, 10:20, 下午8:5, 12:34 等)
+            # 1. 任何形式的時間戳記與日期 (下午 10:25, 上午 7:13, 10:20, 昨天, 剛剛, 星期X, 週X, X月X日等)
             if re.search(r'(?:上午|下午|\bAM\b|\bPM\b)\s*\d{1,2}[:：]?\d{0,2}', t_clean, re.IGNORECASE):
                 return True
             if re.search(r'^\d{1,2}[:：]\d{1,2}$', t_clean):
                 return True
-            # 2. 已讀、已收回訊息、加入/退出等系統提示
-            if any(k in t_clean for k in ['已讀', '已收回', '加入聊天', '退出聊天', '已加入', '邀請', '以「', '記事本', '嗨大家']):
+            if re.match(r'^(?:昨天|前天|今天|剛剛|星期[一二三四五六日天]|週[一二三四五六日天]|\d{1,2}月\d{1,2}日)$', t_clean):
+                return True
+            # 2. 已讀、已收回訊息、加入/退出等系統提示、其他群組名殘影
+            if any(k in t_clean for k in ['已讀', '已收回', '加入聊天', '退出聊天', '已加入', '邀請', '以「', '記事本', '嗨大家', '規劃群', '交流群', '福利社一', '福利社—', 'LINE:']):
                 return True
             # 3. 工具列與懸浮選單按鈕
             if any(k in t_clean for k in ['另存新檔', '儲存', '者存', '傳送至Keep', 'Keep筆', '分享', '刪除', '收回', '貼圖', '置頂', '公告']):
