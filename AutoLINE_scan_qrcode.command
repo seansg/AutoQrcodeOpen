@@ -1642,7 +1642,7 @@ def is_felisa_sender_name(text):
 
 
 def is_felisa_message_duplicate(text):
-    """檢查對話內容是否已推播過（僅比對 2 小時內的歷史訊息，避免跨天/長時間後正常發言被誤擋）"""
+    """檢查對話內容是否已推播過（比對 2 小時內的歷史訊息，包含子字串與模糊相似度）"""
     cand_clean = re.sub(r'以「.*?」加入聊天.*', '', text)
     cand_clean = re.sub(r'儲存！另存新檔！.*', '', cand_clean)
     cand_clean = re.sub(r'[^\w\u4e00-\u9fa5]', '', cand_clean.lower())
@@ -1665,16 +1665,18 @@ def is_felisa_message_duplicate(text):
         if cand_clean == old_clean:
             return True
 
-        # 2. 包含關係（子字串）且兩者長度極為接近（比例 >= 0.85）
-        if min(len(cand_clean), len(old_clean)) >= 4:
-            if cand_clean in old_clean or old_clean in cand_clean:
-                if min(len(cand_clean), len(old_clean)) / max(len(cand_clean), len(old_clean)) >= 0.85:
-                    return True
+        # 2. 候選文字是已發送訊息的子字串（因聊天室捲動導致只看見後半部或局部文字）
+        if len(cand_clean) >= 4 and cand_clean in old_clean:
+            return True
 
-            # 3. 模糊相似度 (SequenceMatcher >= 0.85，防止 OCR 輕微錯字重複推播)
-            ratio = difflib.SequenceMatcher(None, cand_clean, old_clean).ratio()
-            if ratio >= 0.85:
-                return True
+        # 3. 已發送訊息是候選文字的子字串（之前發送過截斷版）
+        if len(old_clean) >= 6 and old_clean in cand_clean:
+            return True
+
+        # 4. 模糊相似度 (SequenceMatcher >= 0.70，防止 OCR 輕微錯字或局部捲動重複推播)
+        ratio = difflib.SequenceMatcher(None, cand_clean, old_clean).ratio()
+        if ratio >= 0.70:
+            return True
 
     return False
 
@@ -1779,7 +1781,7 @@ def get_image_dhash(img, hash_size=8):
 
 
 def is_felisa_image_duplicate(crop):
-    """檢查圖片是否已推播過（Hamming 距離 <= 5 視為相同圖片）"""
+    """檢查圖片是否已推播過（Hamming 距離 <= 12 視為相同圖片，容許裁切微移）"""
     global _FELISA_PROCESSED_IMAGES
     if crop is None or crop.size == 0:
         return True
@@ -1790,7 +1792,7 @@ def is_felisa_image_duplicate(crop):
         try:
             old_h = int(old_h_str, 16)
             dist = bin(chash ^ old_h).count("1")
-            if dist <= 5:
+            if dist <= 12:
                 return True
         except Exception:
             pass
@@ -1956,30 +1958,37 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
             clean = re.sub(r'[^\w\u4e00-\u9fa5]', '', str(t).lower())
             if not clean:
                 return False
-            # 只有當長度很短時才進行工具列檢驗，避免誤殺 Felisa 正常的長發言（如「跟大家分享...」）
-            if len(clean) <= 15:
-                exact_toolbar_words = {
+            if len(clean) <= 25:
+                # 獨特工具列特徵關鍵字
+                strong_toolbar_keywords = [
                     '另存新檔', '另存', '新檔', '另仔', '儲存', '者存',
                     '傳送至keep', 'keep筆記', 'keep筆言', 'keep筆', 'keep',
-                    '分享', '筆記', '筆言', '傳送', '傳', '存', '檔', 'een', '另', '仔'
-                }
-                if clean in exact_toolbar_words:
+                    '傳送至'
+                ]
+                if any(k in clean for k in strong_toolbar_keywords):
                     return True
-                # 若整段文字的所有字元均 100% 來自工具列碎字庫（如「新檔另仔」、「傳een」）
-                chars_left = re.sub(r'[另存新檔仔儲者傳送至keep筆言een分享\s\W]', '', clean)
+                if clean in ['傳', '存', '檔', 'een', '另', '仔', 'e6', '分享', '筆記', '筆言']:
+                    return True
+                if '分享' in clean and any(k in clean for k in ['另存', '新檔', '另仔', '儲存', 'keep', '筆記', '筆言', '傳送']):
+                    return True
+                # 若整段文字的所有字元均 100% 來自工具列碎字庫
+                chars_left = re.sub(r'[另存新檔仔儲者傳送至keep筆言een分享v1234567890\s\W]', '', clean)
                 if len(chars_left) == 0:
                     return True
             return False
 
         def _is_chat_noise(t, rx):
             t_clean = t.strip()
-            # 1. 任何形式的獨立時間戳記與日期 (下午 10:25, 上午 7:13, 午 4:52, 10:20, 昨天, 剛剛, 星期X, 週X, X月X日等)
-            if re.match(r'^(?:[上下]?午|\b[AP]M\b)?\s*\d{1,2}[:：]\d{1,2}(?:\s*[AP]M)?$', t_clean, re.IGNORECASE):
-                return True
-            if re.match(r'^(?:[上下]?午|\b[AP]M\b)?\s*\d{1,4}$', t_clean):
-                return True
-            if re.match(r'^(?:昨天|前天|今天|剛剛|星期[一二三四五六日天]|週[一二三四五六日天]|\d{1,2}月\d{1,2}日)$', t_clean):
-                return True
+            # 1. 任何形式的獨立時間戳記與日期 (下午 10:25, 上午 7:13, 午 4:52, 卜4F 4:4, 10:20, 昨天, 剛剛等)
+            if len(t_clean) <= 10:
+                if re.search(r'\d{1,2}[:：]\d{1,2}', t_clean):
+                    return True
+                if re.search(r'[上下卜]?[午fF]\s*\d', t_clean):
+                    return True
+                if re.match(r'^(?:[上下]?午|\b[AP]M\b)?\s*\d{1,4}$', t_clean):
+                    return True
+                if re.match(r'^(?:昨天|前天|今天|剛剛|星期[一二三四五六日天]|週[一二三四五六日天]|\d{1,2}月\d{1,2}日)$', t_clean):
+                    return True
             # 2. 已讀、已收回訊息、加入/退出等系統提示、其他群組名殘影
             if any(k in t_clean for k in ['已讀', '已收回', '加入聊天', '退出聊天', '已加入', '邀請', '以「', '記事本', '嗨大家', '規劃群', '交流群', '福利社一', '福利社—', 'LINE:']):
                 return True
