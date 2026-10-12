@@ -1950,8 +1950,11 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
 
         items.sort(key=lambda it: it["y"])
 
-        # 動態測定聊天室發言者抬頭的基準左側欄座標 (自動適應是否包含視窗陰影或縮放)
-        left_x_candidates = [it["x"] for it in items if "felisa" in it["text"].lower() and it["rel_x"] < 0.40]
+        # 動態測定聊天室發言者抬頭的基準左側欄座標 (嚴格限定在大頭貼右側 8% ~ 18% 寬度區間，杜絕任何引用縮排誤判)
+        left_x_candidates = [
+            it["x"] for it in items
+            if int(0.08 * fw) <= it["x"] <= int(0.18 * fw) and 0.06 <= it["rel_y"] <= 0.92
+        ]
         base_x = min(left_x_candidates) if left_x_candidates else int(0.14 * fw)
 
         def _is_toolbar_noise(t):
@@ -1990,7 +1993,7 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                 if re.match(r'^(?:昨天|前天|今天|剛剛|星期[一二三四五六日天]|週[一二三四五六日天]|\d{1,2}月\d{1,2}日)$', t_clean):
                     return True
             # 2. 已讀、已收回訊息、加入/退出等系統提示、其他群組名殘影
-            if any(k in t_clean for k in ['已讀', '已收回', '加入聊天', '退出聊天', '已加入', '邀請', '以「', '記事本', '嗨大家', '規劃群', '交流群', '福利社一', '福利社—', 'LINE:']):
+            if any(k in t_clean for k in ['已讀', '已收回', '加入聊天', '退出聊天', '已加入', '邀請', '以「', '記事本', '嗨大家', '規劃群', '交流群', '福利社一', '福利社—', 'LINE:', '尚未閱讀']):
                 return True
             # 3. 工具列與懸浮選單按鈕（包含 OCR 錯別字另仔、新檔、者存、een等）
             if _is_toolbar_noise(t_clean):
@@ -2006,23 +2009,23 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
         def _is_sender_header(it):
             t = it["text"].strip()
             rx, ry = it["rel_x"], it["rel_y"]
-            # 視窗頂部標題列與底部輸入列不屬於對話訊息區間
-            if rx > 0.45 or ry < 0.06 or ry > 0.92:
+            # 發言者抬頭必定在左側欄位 (rx <= 0.18)，絕對不會是氣泡內縮引用 (rx > 0.20)
+            if rx > 0.18 or ry < 0.06 or ry > 0.92:
                 return False
-            # 發言者姓名抬頭必定對齊聊天室左側基準線 (base_x +/- 12px，排除氣泡內文與引用內縮)
-            if abs(it["x"] - base_x) > 12:
+            # 發言者姓名抬頭必定對齊聊天室左側基準線 (base_x +/- 14px)
+            if abs(it["x"] - base_x) > 14:
                 return False
-            if len(t) < 2 or len(t) > 25:
+            if len(t) < 1 or len(t) > 30:
                 return False
-            if re.match(r'^\d+$', t):
+            if re.match(r'^\d{1,4}$', t):
                 return False
             if t.startswith("@") or t.startswith("＠"):
                 return False
-            if any(k in t for k in ['回覆', '引用', 'reply', 'quote', '以「', '記事本', '嗨大家', '下午', '上午', '已讀', '已收回', '另存新檔', '儲存', '分享', 'Keep', '筆記']):
+            if any(k in t for k in ['回覆', '引用', 'reply', 'quote', '以「', '記事本', '嗨大家', '下午', '上午', '已讀', '已收回', '另存新檔', '儲存', '分享', 'Keep', '筆記', '未閱讀']):
                 return False
             return True
 
-        # 掃描畫面上所有發言者，找出 Felisa 的發言回合
+        # 掃描畫面上所有發言者，找出 Felisa 的真正發言回合（排除引用他人發言）
         felisa_turns = []
         for idx, it in enumerate(items):
             if _is_sender_header(it) and is_felisa_sender_name(it["text"]):
@@ -2038,11 +2041,17 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
             raw_turn_items = []
             for j in range(sender_idx + 1, len(items)):
                 it = items[j]
-                # 垂直超出合理對話長度 (最多 65% 高度) 視為結束
-                if it["y"] - sender_y > int(0.65 * fh):
+                # 垂直超出合理發言長度 (最多 55% 高度) 視為結束
+                if it["y"] - sender_y > int(0.55 * fh):
                     break
                 # 若遇到下一個使用者的姓名抬頭，代表當前發言回合結束
                 if _is_sender_header(it):
+                    break
+                # 若遇到系統提示橫幅 (尚未閱讀訊息、加入/退出等)，回合立即結束
+                if any(k in it["text"] for k in ['尚未閱讀', '加入聊天', '退出聊天', '已加入', '邀請', '記事本']):
+                    break
+                # 若遇到群友引用 Felisa 的內縮抬頭 (rel_x > 0.18)，代表 Felisa 發言早已結束
+                if "felisa" in it["text"].lower() and it["rel_x"] > 0.18:
                     break
                 raw_turn_items.append(it)
 
