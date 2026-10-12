@@ -2751,14 +2751,34 @@ def activate_line_for_refresh():
         return False
 
 
+def _read_barcodes_with_timeout(img, timeout_sec=1.5):
+    """安全調用 zxingcpp，帶有超時保護與 try_rotate=False，防止 C++ 底層卡死整個進程"""
+    if not _ZXING_AVAILABLE or img is None or img.size == 0:
+        return []
+    res_box = []
+    def _worker():
+        try:
+            r = zxingcpp.read_barcodes(img, formats=zxingcpp.BarcodeFormat.QRCode, try_rotate=False)
+            res_box.append(r)
+        except Exception:
+            pass
+    th = threading.Thread(target=_worker, daemon=True)
+    th.start()
+    th.join(timeout=timeout_sec)
+    if th.is_alive():
+        logger.warning(f"⚠️ zxing-cpp 辨識超時 ({timeout_sec}s)，自動跳過以防守護程序卡死")
+        return []
+    return res_box[0] if res_box else []
+
+
 def detect_qrcodes(frame, save_debug=False):
     """偵測 QR codes，支援 zxing-cpp（高辨識率）、pyzbar 及多種影像前處理方法"""
     all_urls = set()
 
-    # 1. 優先使用 zxing-cpp 直接解碼（速度約 2~10ms，且對高密度、微縮、手機截圖 QR 辨識極佳）
+    # 1. 優先使用 zxing-cpp 直接解碼（速度約 2~10ms，設定超時保護防死結）
     if _ZXING_AVAILABLE:
         try:
-            results = zxingcpp.read_barcodes(frame, formats=zxingcpp.BarcodeFormat.QRCode)
+            results = _read_barcodes_with_timeout(frame, timeout_sec=1.5)
             for r in results:
                 if r.valid and r.text:
                     all_urls.add(r.text)
@@ -2803,9 +2823,10 @@ def detect_qrcodes(frame, save_debug=False):
     processed_frames = preprocess_image(frame)
     for i, processed in enumerate(processed_frames):
         scale_div = 2.0 if i > 0 else 1.0
-        if _ZXING_AVAILABLE:
+        # zxing 僅測試前 3 種平滑/增強影像 (gray, scaled, enhanced)，絕對不傳入 i=3 (adaptive) 避免二值噪點卡死
+        if _ZXING_AVAILABLE and i < 3:
             try:
-                results = zxingcpp.read_barcodes(processed, formats=zxingcpp.BarcodeFormat.QRCode)
+                results = _read_barcodes_with_timeout(processed, timeout_sec=1.5)
                 for r in results:
                     if r.valid and r.text:
                         all_urls.add(r.text)
