@@ -1642,7 +1642,7 @@ def is_felisa_sender_name(text):
 
 
 def is_felisa_message_duplicate(text):
-    """檢查對話內容是否已推播過（結合完全比對、子字串比對、模糊相似度 >= 65%、字元重疊率 >= 65%）"""
+    """檢查對話內容是否已推播過（僅比對 2 小時內的歷史訊息，避免跨天/長時間後正常發言被誤擋）"""
     cand_clean = re.sub(r'以「.*?」加入聊天.*', '', text)
     cand_clean = re.sub(r'儲存！另存新檔！.*', '', cand_clean)
     cand_clean = re.sub(r'[^\w\u4e00-\u9fa5]', '', cand_clean.lower())
@@ -1650,7 +1650,13 @@ def is_felisa_message_duplicate(text):
     if not cand_clean or len(cand_clean) < 1:
         return True
 
+    now = time.time()
     for item in _FELISA_PROCESSED_MESSAGES:
+        # 只比對最近 2 小時（7200 秒）內的訊息，超過 2 小時視為新訊息
+        msg_time = item.get("timestamp", 0)
+        if msg_time > 0 and (now - msg_time) > 7200:
+            continue
+
         old_clean = item.get("clean", "")
         if not old_clean:
             continue
@@ -1659,23 +1665,15 @@ def is_felisa_message_duplicate(text):
         if cand_clean == old_clean:
             return True
 
-        # 2. 包含關係（子字串）且長度比例 > 0.4
-        if min(len(cand_clean), len(old_clean)) >= 3:
+        # 2. 包含關係（子字串）且兩者長度極為接近（比例 >= 0.85）
+        if min(len(cand_clean), len(old_clean)) >= 4:
             if cand_clean in old_clean or old_clean in cand_clean:
-                if min(len(cand_clean), len(old_clean)) / max(len(cand_clean), len(old_clean)) >= 0.40:
+                if min(len(cand_clean), len(old_clean)) / max(len(cand_clean), len(old_clean)) >= 0.85:
                     return True
 
-            # 3. 模糊相似度 (SequenceMatcher)
+            # 3. 模糊相似度 (SequenceMatcher >= 0.85，防止 OCR 輕微錯字重複推播)
             ratio = difflib.SequenceMatcher(None, cand_clean, old_clean).ratio()
-            if ratio >= 0.65:
-                return True
-
-        # 4. 字元集合重疊率 (防止 OCR 錯別字如「群友先吃」vs「jny友先吃」)
-        c_set, o_set = set(cand_clean), set(old_clean)
-        common = c_set & o_set
-        if len(common) >= 2:
-            overlap = len(common) / min(len(c_set), len(o_set))
-            if overlap >= 0.65:
+            if ratio >= 0.85:
                 return True
 
     return False
@@ -1833,20 +1831,21 @@ def is_red_packet_image(crop):
     return False
 
 
-def crop_line_image_card(frame, sender_item, tb_item, time_item=None):
+def crop_line_image_card(frame, y_top_limit, tb_item, time_item=None):
     """
     從 LINE 對話視窗中精準裁切發言者傳送之圖片卡片。
-    以發言者抬頭底部為頂界、工具列 (另存新檔/傳送至Keep) 頂部為底界，
+    以 y_top_limit 為頂界、工具列 (另存新檔/傳送至Keep) 頂部為底界，
     並透過垂直邊界明度/色彩階梯自動偵測左右邊界，剔除多餘背景。
+    回傳 (crop_image, bbox) 或 (None, None)，其中 bbox 為 (y_top, y_bottom, x_left, x_right)
     """
-    if frame is None or tb_item is None or sender_item is None:
-        return None
+    if frame is None or tb_item is None:
+        return None, None
     try:
         fh, fw = frame.shape[:2]
-        y_top = sender_item['y'] + sender_item['h'] + 3
-        y_bottom = tb_item['y'] - 2
+        y_top = max(0, int(y_top_limit) + 3)
+        y_bottom = int(tb_item['y']) - 2
         if y_bottom - y_top < 30:
-            return None
+            return None, None
 
         tb_x = tb_item['x']
         mid_y1 = y_top + int(0.2 * (y_bottom - y_top))
@@ -1882,21 +1881,23 @@ def crop_line_image_card(frame, sender_item, tb_item, time_item=None):
 
         crop = frame[y_top:y_bottom, best_left_x:best_right_x + 1]
         if crop.shape[0] < 30 or crop.shape[1] < 30:
-            return None
-        return crop
+            return None, None
+        bbox = (y_top, y_bottom, best_left_x, best_right_x)
+        return crop, bbox
     except Exception as e:
         logger.debug(f"裁切圖片卡片例外: {e}")
-        return None
+        return None, None
 
 
 def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利社—交流群"):
     """
-    針對熊熊福利社聊天室視窗，深度解析 LINE 對話氣泡結構：
-    1. 透過 Vision OCR 精準定位發言者抬頭 Felisa (動態對齊左側起始欄，排除引用卡片與 @felisa 內縮行)
-    2. 識別目標發言者底下的所有訊息區塊，嚴格過濾時間戳記 (下午 7:17, 10:20 等)、已讀標記、浮動工具列
-    3. 自動偵測「引用回覆」橫向分隔線，剔除分隔線上方之歷史引用內容與被引用者抬頭，僅傳送分隔線下方 Felisa 真實回覆
-    4. 嚴格依據對話氣泡垂直間距與邊界組合完整訊息，杜絕跨發言者誤收與圖片迴圈重複廣播
-    5. 嚴格只透過 Telegram Bot 發送，不經過 LINE Messaging API
+    針對熊熊福利社聊天室視窗，深度解析 LINE 對話氣泡與圖片：
+    1. 透過 Vision OCR 精準定位發言者抬頭 Felisa (動態對齊左側起始欄)
+    2. 完整識別目標發言者回合內的所有訊息區塊（支援文字氣泡、多則連續發言、圖片卡片並存）
+    3. 若有圖片卡片（非紅包），截圖直傳 Telegram，並精準排除圖片內的 OCR 雜字
+    4. 依垂直換行間距將同一回合的行分群為獨立對話氣泡（絕不遺漏任何連續發言）
+    5. 自動偵測「引用回覆」橫向分隔線，剔除分隔線上方之歷史引用內容
+    6. 嚴格只透過 Telegram Bot 發送，不經過 LINE Messaging API
     """
     if not _VISION_AVAILABLE or frame is None:
         return
@@ -1953,18 +1954,20 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
 
         def _is_chat_noise(t, rx):
             t_clean = t.strip()
-            # 1. 任何形式的時間戳記與日期 (下午 10:25, 上午 7:13, 10:20, 昨天, 剛剛, 星期X, 週X, X月X日等)
-            if re.search(r'(?:上午|下午|\bAM\b|\bPM\b)\s*\d{1,2}[:：]?\d{0,2}', t_clean, re.IGNORECASE):
+            # 1. 任何形式的時間戳記與日期 (下午 10:25, 上午 7:13, 午 4:52, 10:20, 昨天, 剛剛, 星期X, 週X, X月X日等)
+            if re.search(r'(?:[上下]?午|\b[AP]M\b)?\s*\d{1,2}[:：]\d{1,2}', t_clean, re.IGNORECASE):
                 return True
             if re.search(r'^\d{1,2}[:：]\d{1,2}$', t_clean):
+                return True
+            if re.match(r'^(?:[上下]?午|\b[AP]M\b)?\s*\d{1,4}$', t_clean):
                 return True
             if re.match(r'^(?:昨天|前天|今天|剛剛|星期[一二三四五六日天]|週[一二三四五六日天]|\d{1,2}月\d{1,2}日)$', t_clean):
                 return True
             # 2. 已讀、已收回訊息、加入/退出等系統提示、其他群組名殘影
             if any(k in t_clean for k in ['已讀', '已收回', '加入聊天', '退出聊天', '已加入', '邀請', '以「', '記事本', '嗨大家', '規劃群', '交流群', '福利社一', '福利社—', 'LINE:']):
                 return True
-            # 3. 工具列與懸浮選單按鈕
-            if any(k in t_clean for k in ['另存新檔', '儲存', '者存', '傳送至Keep', 'Keep筆', '分享', '刪除', '收回', '貼圖', '置頂', '公告']):
+            # 3. 工具列與懸浮選單按鈕（包含 OCR 錯別字另仔、新檔、者存）
+            if any(k in t_clean for k in ['另存新檔', '另存', '新檔', '另仔', '儲存', '者存', '傳送至Keep', 'Keep筆', 'Keep', '分享', '刪除', '收回', '貼圖', '置頂', '公告']):
                 return True
             # 4. 右側已讀數字 (如 12, 5)
             if rx > 0.38 and re.match(r'^\d{1,3}$', t_clean):
@@ -2005,15 +2008,13 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
         for sender_idx in felisa_turns:
             sender_item = items[sender_idx]
             sender_y = sender_item["y"]
-            prev_y = sender_y
-            candidate_items = []
-            tb_item = None
-            time_item = None
+            turn_items = []
+            tb_items = []
 
             for j in range(sender_idx + 1, len(items)):
                 it = items[j]
-                # 垂直超出合理對話長度 (最多 45% 高度) 視為結束
-                if it["y"] - sender_y > int(0.45 * fh):
+                # 垂直超出合理對話長度 (最多 65% 高度) 視為結束
+                if it["y"] - sender_y > int(0.65 * fh):
                     break
                 # 若遇到下一個使用者的姓名抬頭，代表當前發言回合結束
                 if _is_sender_header(it):
@@ -2021,104 +2022,129 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
 
                 clean_t = it["text"].strip()
                 # 檢查是否為圖片工具列（另存新檔、傳送至Keep等）
-                if any(k in clean_t for k in ['另存新檔', '傳送至Keep', 'Keep筆記', 'Keep筆言', 'Keep筆']) or \
-                   ('儲存' in clean_t and any(k in clean_t for k in ['分享', '筆記', '新檔'])):
-                    tb_item = it
+                if any(k in clean_t for k in ['另存新檔', '另存', '新檔', '另仔', '傳送至Keep', 'Keep筆記', 'Keep筆言', 'Keep筆', 'Keep']) or \
+                   ('儲存' in clean_t and any(k in clean_t for k in ['分享', '筆記', '新檔', '另仔'])):
+                    tb_items.append(it)
+                    continue
 
-                # 檢查時間戳記
-                if re.search(r'(?:上午|下午|\bAM\b|\bPM\b)\s*\d{1,2}[:：]?\d{0,2}', clean_t, re.IGNORECASE):
-                    time_item = it
-
-                # 遇到雜訊、時間戳記、已讀、工具列等，跳過
+                # 遇到雜訊（時間戳記、已讀、工具列等），跳過
                 if _is_chat_noise(it["text"], it["rel_x"]):
                     continue
 
-                # 若已經遇到時間戳記（位於對話氣泡右下角），後續超過該時間戳記垂直位置之文字必屬於下一則發言
-                if time_item and it["y"] > time_item["y"] + 20:
-                    break
-
-                # 若與上一行垂直間隔超過 50px，代表跨越到不同訊息氣泡，結束當前氣泡收集
-                gap = it["y"] - prev_y
-                if gap > 50:
-                    break
-                prev_y = it["y"]
-                candidate_items.append(it)
+                turn_items.append(it)
 
             # ── 1. 圖片處理：如果是圖片，除非是紅包，不然就直接截圖傳給我 ──
-            if tb_item is not None:
-                crop = crop_line_image_card(frame, sender_item, tb_item, time_item=time_item)
-                if crop is not None:
+            image_bboxes = []
+            for tb_item in tb_items:
+                # 找出此圖片卡片的頂部邊界（上一個文字項目的底部，或發言者姓名抬頭底部）
+                items_above_tb = [it for it in turn_items if (it['y'] + it['h']) < tb_item['y'] - 30]
+                y_top_limit = max([it['y'] + it['h'] for it in items_above_tb], default=sender_item['y'] + sender_item['h'])
+                
+                crop, bbox = crop_line_image_card(frame, y_top_limit, tb_item)
+                if crop is not None and bbox is not None:
+                    image_bboxes.append(bbox)
+
                     # 檢查是否為紅包（大樹熊金光頭像或包含 Pionex 紅包 QR Code / 連結）
                     if is_red_packet_image(crop):
                         logger.info("🧧 [Felisa 圖片] 偵測到紅包圖片/QR Code，交由紅包自動領取流程處理")
-                        continue
+                    else:
+                        # 非紅包圖片：直接截圖傳給我（去重避免高頻重複推播）
+                        if not is_felisa_image_duplicate(crop):
+                            ok, png_buf = cv2.imencode(".png", crop)
+                            if ok:
+                                caption = "📢 【熊熊福利社】Felisa 傳送了圖片："
+                                logger.info("🖼️  [Felisa 圖片] 偵測到非紅包圖片，已截圖直傳 Telegram")
+                                send_felisa_telegram_notification(caption, raw_png_bytes=png_buf.tobytes())
+                                record_felisa_image_processed(crop)
 
-                    # 非紅包圖片：直接截圖傳給我
-                    if is_felisa_image_duplicate(crop):
-                        continue
+            # ── 2. 文字氣泡處理：排除圖片卡片內的 OCR 雜字，並依換行間距分群為獨立對話氣泡 ──
+            def _is_inside_any_image(it):
+                cy = it['y'] + it['h'] // 2
+                cx = it['x'] + it['w'] // 2
+                for (b_yt, b_yb, b_xl, b_xr) in image_bboxes:
+                    # 包含圖片卡片本體及緊貼於圖片下方的工具列按鈕區域 (向下擴展 50px)
+                    if (b_yt - 5 <= cy <= b_yb + 50) and (b_xl - 20 <= cx <= b_xr + 20):
+                        return True
+                return False
 
-                    ok, png_buf = cv2.imencode(".png", crop)
-                    if ok:
-                        caption = "📢 【熊熊福利社】Felisa 傳送了圖片："
-                        logger.info("🖼️  [Felisa 圖片] 偵測到非紅包圖片，已截圖直傳 Telegram")
-                        send_felisa_telegram_notification(caption, raw_png_bytes=png_buf.tobytes())
-                        record_felisa_image_processed(crop)
-                        # 圖片已截圖直傳，跳過後續將圖片 OCR 內容發送為文字氣泡
-                        continue
-
-            # ── 2. 文字氣泡處理 ──
-            if not candidate_items:
+            remaining_text_items = [it for it in turn_items if not _is_inside_any_image(it)]
+            if not remaining_text_items:
                 continue
 
-            # 偵測對話氣泡內是否存在引用回覆分隔線（實心灰線）
-            min_x = min(it["x"] for it in candidate_items)
-            max_y = max(it["y"] + it["h"] for it in candidate_items)
-            sep_y = find_reply_separator_line(frame, sender_y, max_y, min_x=min_x)
-            if sep_y is not None:
-                logger.info(f"🔍 [Felisa 引用回覆] 偵測到回覆分隔線 (y={sep_y})，剔除分隔線上方之歷史引用")
+            # 依垂直間距分群為獨立的對話氣泡（處理同一發言者連續發送多則訊息）
+            bubbles = []
+            current_bubble = []
+            for it in remaining_text_items:
+                if not current_bubble:
+                    current_bubble.append(it)
+                else:
+                    prev = current_bubble[-1]
+                    gap = it["y"] - (prev["y"] + prev["h"])
+                    # 同一氣泡內的換行間距一般 <= 18px；大於 18px 視為分開的對話氣泡
+                    if gap <= 18:
+                        current_bubble.append(it)
+                    else:
+                        bubbles.append(current_bubble)
+                        current_bubble = [it]
+            if current_bubble:
+                bubbles.append(current_bubble)
 
-            turn_lines = []
-            for it in candidate_items:
-                # 若存在引用回覆分隔線，嚴格剔除分隔線上方之歷史引用內容與被引用者抬頭
-                if sep_y is not None and it["y"] <= sep_y:
-                    logger.debug(f"跳過引用內容: {it['text']} (y={it['y']} <= sep_y={sep_y})")
-                    continue
-
-                # 排除發言者姓名重複行 (如 'Felisa', '@felisa')
-                if it["text"].strip().lower() in ['felisa', '@felisa', 'felis', 'elisa']:
-                    continue
-
-                turn_lines.append(it["text"])
-
-            if not turn_lines:
-                continue
-
-            bubble_text = "\n".join(turn_lines).strip()
-            clean_content = re.sub(r'[^\w\u4e00-\u9fa5]', '', bubble_text.lower())
-
-            # 杜絕將合約截圖誤當作純文字氣泡發送（如 BTC/USDT、投資額、保證金、止盈止損、收益率等）
             chart_keywords = ['btciusdt', 'usdt本位', '簡易合約', '收益率', '投資額', '保證金', '止盈', '止損', '強平價', '閃電平倉', '平倉', '持倉均價', '最新價格', '未實現盈虧']
-            if any(k in clean_content for k in chart_keywords):
-                logger.debug(f"跳過合約截圖之 OCR 純文字雜訊: {bubble_text[:30]}...")
-                continue
-
-            # 訊息有效性檢查：單字需為有效回覆意向詞（如 1, 2, +1, 好, 收, ok 等），避免零散雜字誤報
             valid_single_char = {
                 '1', '2', '3', '0', '+1', '-1',
                 '好', '收', '對', '是', '恩', '嗯', '可', '行', '穩',
                 '買', '賣', '多', '空', '排', '跟', '謝', '推',
                 'ok', 'yes', 'no'
             }
-            if len(clean_content) < 2 and clean_content not in valid_single_char:
-                continue
 
-            # 去重判定
-            if is_felisa_message_duplicate(bubble_text):
-                continue
+            for bubble_items in bubbles:
+                # 偵測對話氣泡內是否存在引用回覆分隔線（實心灰線）
+                min_x = min(it["x"] for it in bubble_items)
+                max_y = max(it["y"] + it["h"] for it in bubble_items)
+                bubble_min_y = min(it["y"] for it in bubble_items)
+                sep_y = find_reply_separator_line(frame, bubble_min_y, max_y, min_x=min_x)
+                if sep_y is not None:
+                    logger.info(f"🔍 [Felisa 引用回覆] 偵測到回覆分隔線 (y={sep_y})，剔除分隔線上方之歷史引用")
 
-            push_msg = f"📢 【熊熊福利社】Felisa 最新發言：\n\n💬 「{bubble_text}」"
-            send_felisa_telegram_notification(push_msg)
-            record_felisa_message_processed(bubble_text)
+                turn_lines = []
+                for it in bubble_items:
+                    # 若存在引用回覆分隔線，嚴格剔除分隔線上方之歷史引用內容與被引用者抬頭
+                    if sep_y is not None and it["y"] <= sep_y:
+                        logger.debug(f"跳過引用內容: {it['text']} (y={it['y']} <= sep_y={sep_y})")
+                        continue
+
+                    # 排除發言者姓名重複行 (如 'Felisa', '@felisa')
+                    if it["text"].strip().lower() in ['felisa', '@felisa', 'felis', 'elisa']:
+                        continue
+
+                    turn_lines.append(it["text"])
+
+                if not turn_lines:
+                    continue
+
+                bubble_text = "\n".join(turn_lines).strip()
+                clean_content = re.sub(r'[^\w\u4e00-\u9fa5]', '', bubble_text.lower())
+
+                # 排除純時間戳記雜訊（如「午452」、「452」）
+                if re.match(r'^(?:[上下]?午)?\d{1,4}$', clean_content):
+                    continue
+
+                # 杜絕將合約截圖誤當作純文字氣泡發送
+                if any(k in clean_content for k in chart_keywords):
+                    logger.debug(f"跳過合約截圖之 OCR 純文字雜訊: {bubble_text[:30]}...")
+                    continue
+
+                # 訊息有效性檢查
+                if len(clean_content) < 2 and clean_content not in valid_single_char:
+                    continue
+
+                # 去重判定（僅比對 2 小時內的歷史發言）
+                if is_felisa_message_duplicate(bubble_text):
+                    continue
+
+                push_msg = f"📢 【熊熊福利社】Felisa 最新發言：\n\n💬 「{bubble_text}」"
+                send_felisa_telegram_notification(push_msg)
+                record_felisa_message_processed(bubble_text)
 
     except Exception as e:
         logger.debug(f"偵測 Felisa 對話氣泡例外: {e}")
@@ -3433,6 +3459,15 @@ def start_monitor():
                     # 處理所有視窗的截圖 (url -> 來源視窗名稱)
                     current_urls = {}
                     for frame, window_id, bounds, win_name in frames:
+                        # 支援外部觸發即時視窗截圖除錯
+                        if os.path.exists('/tmp/dump_line_frame') and is_target_felisa_window(win_name):
+                            try:
+                                os.remove('/tmp/dump_line_frame')
+                                cv2.imwrite('/tmp/line_debug.png', frame)
+                                logger.info('📸 [除錯] 已成功儲存 Felisa 當前視窗截圖至 /tmp/line_debug.png')
+                            except Exception as e:
+                                logger.debug(f"除錯畫面儲存失敗: {e}")
+
                         # 畫面沒變就跳過偵測（已處理過的 URL 由 processed_urls 去重）
                         if _frame_unchanged(window_id, frame):
                             continue
