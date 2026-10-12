@@ -1952,12 +1952,29 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
         left_x_candidates = [it["x"] for it in items if "felisa" in it["text"].lower() and it["rel_x"] < 0.40]
         base_x = min(left_x_candidates) if left_x_candidates else int(0.14 * fw)
 
+        def _is_toolbar_noise(t):
+            clean = re.sub(r'[^\w\u4e00-\u9fa5]', '', str(t).lower())
+            if not clean:
+                return False
+            # 只有當長度很短時才進行工具列檢驗，避免誤殺 Felisa 正常的長發言（如「跟大家分享...」）
+            if len(clean) <= 15:
+                exact_toolbar_words = {
+                    '另存新檔', '另存', '新檔', '另仔', '儲存', '者存',
+                    '傳送至keep', 'keep筆記', 'keep筆言', 'keep筆', 'keep',
+                    '分享', '筆記', '筆言', '傳送', '傳', '存', '檔', 'een', '另', '仔'
+                }
+                if clean in exact_toolbar_words:
+                    return True
+                # 若整段文字的所有字元均 100% 來自工具列碎字庫（如「新檔另仔」、「傳een」）
+                chars_left = re.sub(r'[另存新檔仔儲者傳送至keep筆言een分享\s\W]', '', clean)
+                if len(chars_left) == 0:
+                    return True
+            return False
+
         def _is_chat_noise(t, rx):
             t_clean = t.strip()
-            # 1. 任何形式的時間戳記與日期 (下午 10:25, 上午 7:13, 午 4:52, 10:20, 昨天, 剛剛, 星期X, 週X, X月X日等)
-            if re.search(r'(?:[上下]?午|\b[AP]M\b)?\s*\d{1,2}[:：]\d{1,2}', t_clean, re.IGNORECASE):
-                return True
-            if re.search(r'^\d{1,2}[:：]\d{1,2}$', t_clean):
+            # 1. 任何形式的獨立時間戳記與日期 (下午 10:25, 上午 7:13, 午 4:52, 10:20, 昨天, 剛剛, 星期X, 週X, X月X日等)
+            if re.match(r'^(?:[上下]?午|\b[AP]M\b)?\s*\d{1,2}[:：]\d{1,2}(?:\s*[AP]M)?$', t_clean, re.IGNORECASE):
                 return True
             if re.match(r'^(?:[上下]?午|\b[AP]M\b)?\s*\d{1,4}$', t_clean):
                 return True
@@ -1966,8 +1983,8 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
             # 2. 已讀、已收回訊息、加入/退出等系統提示、其他群組名殘影
             if any(k in t_clean for k in ['已讀', '已收回', '加入聊天', '退出聊天', '已加入', '邀請', '以「', '記事本', '嗨大家', '規劃群', '交流群', '福利社一', '福利社—', 'LINE:']):
                 return True
-            # 3. 工具列與懸浮選單按鈕（包含 OCR 錯別字另仔、新檔、者存）
-            if any(k in t_clean for k in ['另存新檔', '另存', '新檔', '另仔', '儲存', '者存', '傳送至Keep', 'Keep筆', 'Keep', '分享', '刪除', '收回', '貼圖', '置頂', '公告']):
+            # 3. 工具列與懸浮選單按鈕（包含 OCR 錯別字另仔、新檔、者存、een等）
+            if _is_toolbar_noise(t_clean):
                 return True
             # 4. 右側已讀數字 (如 12, 5)
             if rx > 0.38 and re.match(r'^\d{1,3}$', t_clean):
@@ -2008,9 +2025,8 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
         for sender_idx in felisa_turns:
             sender_item = items[sender_idx]
             sender_y = sender_item["y"]
-            turn_items = []
-            tb_items = []
-
+            # 1. 收集此發言回合內的所有原始候選項目
+            raw_turn_items = []
             for j in range(sender_idx + 1, len(items)):
                 it = items[j]
                 # 垂直超出合理對話長度 (最多 65% 高度) 視為結束
@@ -2019,23 +2035,45 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                 # 若遇到下一個使用者的姓名抬頭，代表當前發言回合結束
                 if _is_sender_header(it):
                     break
+                raw_turn_items.append(it)
 
+            # 2. 找出圖片工具列按鈕所在的水平 y 座標（整排按鈕通常 y 座標誤差在 12px 內）
+            toolbar_y_list = [it["y"] for it in raw_turn_items if _is_toolbar_noise(it["text"])]
+
+            def _is_on_toolbar_row(it):
+                return any(abs(it["y"] - ty) <= 12 for ty in toolbar_y_list)
+
+            tb_items = []
+            turn_items = []
+            for it in raw_turn_items:
                 clean_t = it["text"].strip()
-                # 檢查是否為圖片工具列（另存新檔、傳送至Keep等）
-                if any(k in clean_t for k in ['另存新檔', '另存', '新檔', '另仔', '傳送至Keep', 'Keep筆記', 'Keep筆言', 'Keep筆', 'Keep']) or \
-                   ('儲存' in clean_t and any(k in clean_t for k in ['分享', '筆記', '新檔', '另仔'])):
+                # 檢查是否為圖片工具列（或落在工具列水平線上之任何碎字殘影）
+                if _is_toolbar_noise(clean_t) or _is_on_toolbar_row(it):
                     tb_items.append(it)
                     continue
 
-                # 遇到雜訊（時間戳記、已讀、工具列等），跳過
-                if _is_chat_noise(it["text"], it["rel_x"]):
+                # 遇到雜訊（時間戳記、已讀等），跳過
+                if _is_chat_noise(clean_t, it["rel_x"]):
                     continue
 
                 turn_items.append(it)
 
             # ── 1. 圖片處理：如果是圖片，除非是紅包，不然就直接截圖傳給我 ──
+            # 合併同行按鈕，取每排的最左側按鈕作為圖片底部邊界錨點（避免同行按鈕重複觸發圖片截圖）
+            unique_tb_anchors = []
+            for it in tb_items:
+                matched = False
+                for idx_u, u in enumerate(unique_tb_anchors):
+                    if abs(it['y'] - u['y']) <= 12:
+                        matched = True
+                        if it['x'] < u['x']:
+                            unique_tb_anchors[idx_u] = it
+                        break
+                if not matched:
+                    unique_tb_anchors.append(it)
+
             image_bboxes = []
-            for tb_item in tb_items:
+            for tb_item in unique_tb_anchors:
                 # 找出此圖片卡片的頂部邊界（上一個文字項目的底部，或發言者姓名抬頭底部）
                 items_above_tb = [it for it in turn_items if (it['y'] + it['h']) < tb_item['y'] - 30]
                 y_top_limit = max([it['y'] + it['h'] for it in items_above_tb], default=sender_item['y'] + sender_item['h'])
@@ -2062,8 +2100,8 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                 cy = it['y'] + it['h'] // 2
                 cx = it['x'] + it['w'] // 2
                 for (b_yt, b_yb, b_xl, b_xr) in image_bboxes:
-                    # 包含圖片卡片本體及緊貼於圖片下方的工具列按鈕區域 (向下擴展 50px)
-                    if (b_yt - 5 <= cy <= b_yb + 50) and (b_xl - 20 <= cx <= b_xr + 20):
+                    # 包含圖片卡片本體及緊貼於圖片下方的工具列按鈕區域 (向下擴展 60px)
+                    if (b_yt - 5 <= cy <= b_yb + 60) and (b_xl - 30 <= cx <= b_xr + 30):
                         return True
                 return False
 
@@ -2125,8 +2163,14 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                 bubble_text = "\n".join(turn_lines).strip()
                 clean_content = re.sub(r'[^\w\u4e00-\u9fa5]', '', bubble_text.lower())
 
-                # 排除純時間戳記雜訊（如「午452」、「452」）
+                # 排除純獨立時間戳記雜訊（如整則只有「下午 4:52」、「午 4:52」、「4:52」、「午452」）
+                if re.match(r'^(?:[上下]?午|\b[AP]M\b)?\s*\d{1,2}[:：]\d{2}$', bubble_text.strip(), re.IGNORECASE):
+                    continue
                 if re.match(r'^(?:[上下]?午)?\d{1,4}$', clean_content):
+                    continue
+
+                # 排除任何純工具列關鍵字或殘影 (如「新檔\n另仔」、「傳\neen」、「另存新檔」)
+                if _is_toolbar_noise(bubble_text) or _is_toolbar_noise(clean_content):
                     continue
 
                 # 杜絕將合約截圖誤當作純文字氣泡發送
