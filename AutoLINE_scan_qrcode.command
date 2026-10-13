@@ -1495,67 +1495,74 @@ def _send_line_push_raw(channel_token, user_id, text, image_url=None):
     return False, False, "Unknown response"
 
 
-def _send_telegram_text(bot_token, chat_id, text):
-    """透過 Telegram Bot API 發送文字訊息"""
+def show_macos_notification(message, title="LINE 監控"):
+    """發送 macOS 桌面橫幅系統通知（確保離線或 Telegram 故障時本地必能收到）"""
     try:
-        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        payload = {
-            "chat_id": chat_id,
-            "text": text
-        }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status == 200
-    except urllib.error.HTTPError as e:
-        err_body = ""
-        try:
-            err_body = e.read().decode("utf-8", errors="ignore")
-        except Exception:
-            pass
-        logger.debug(f"📲 [Telegram 推播] 文字發送失敗: HTTP {e.code} {err_body}")
+        clean_msg = str(message)[:180].replace('\\', '').replace('"', '”')
+        clean_title = str(title)[:60].replace('\\', '').replace('"', '”')
+        script = f'display notification "{clean_msg}" with title "{clean_title}" sound name "Ping"'
+        subprocess.run(["osascript", "-e", script], capture_output=True, timeout=3)
     except Exception as e:
-        logger.debug(f"📲 [Telegram 推播] 文字發送失敗: {e}")
-    return False
+        logger.debug(f"macOS 系統通知發送失敗: {e}")
 
 
-def _send_telegram_photo(bot_token, chat_id, caption="", raw_png_bytes=None, image_url=None):
-    """透過 Telegram Bot API 發送圖片（優先直傳原始二進制圖檔，備用支援外部圖片網址）"""
-    caption_text = (caption or "")[:1024]
-
-    # 1. 優先以 multipart/form-data 直傳 raw_png_bytes（免上傳第三方圖床）
-    if raw_png_bytes:
-        try:
-            boundary = f"----TelegramBoundary{int(time.time() * 1000)}"
+def _send_discord_message(webhook_url, text, raw_png_bytes=None):
+    """透過 Discord Webhook 發送推播通知（支援文字與圖片）"""
+    if not webhook_url:
+        return False
+    try:
+        if raw_png_bytes:
+            boundary = f"----DiscordBoundary{int(time.time() * 1000)}"
             body = bytearray()
-            # chat_id
             body.extend(f"--{boundary}\r\n".encode("utf-8"))
-            body.extend(f'Content-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n'.encode("utf-8"))
-            # caption
-            if caption_text:
-                body.extend(f"--{boundary}\r\n".encode("utf-8"))
-                body.extend(f'Content-Disposition: form-data; name="caption"\r\n\r\n{caption_text}\r\n'.encode("utf-8"))
-            # photo file
-            body.extend(f"--{boundary}\r\n".encode("utf-8"))
-            body.extend(b'Content-Disposition: form-data; name="photo"; filename="qrcode.png"\r\n')
+            body.extend(b'Content-Disposition: form-data; name="content"\r\n\r\n')
+            body.extend((text[:1900] or "📷 傳送了圖片").encode("utf-8"))
+            body.extend(f"\r\n--{boundary}\r\n".encode("utf-8"))
+            body.extend(b'Content-Disposition: form-data; name="file"; filename="image.png"\r\n')
             body.extend(b'Content-Type: image/png\r\n\r\n')
             body.extend(raw_png_bytes)
             body.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
-
             req = urllib.request.Request(
-                f"https://api.telegram.org/bot{bot_token}/sendPhoto",
+                webhook_url,
                 data=bytes(body),
                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
                 method="POST"
             )
-            with urllib.request.urlopen(req, timeout=12) as resp:
+        else:
+            payload = {"content": text[:2000]}
+            req = urllib.request.Request(
+                webhook_url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            if resp.status in [200, 204]:
+                logger.info("📲 [Discord 推播] 訊息發送成功")
+                return True
+    except Exception as e:
+        logger.debug(f"📲 [Discord 推播] 發送失敗: {e}")
+    return False
+
+
+def _send_telegram_text(bot_token, chat_id, text):
+    """透過 Telegram Bot API 發送文字訊息"""
+    tg_base = os.environ.get("TELEGRAM_API_BASE", "").strip().rstrip("/") or "https://api.telegram.org"
+    for attempt in range(2):
+        try:
+            url = f"{tg_base}/bot{bot_token}/sendMessage"
+            payload = {
+                "chat_id": chat_id,
+                "text": text
+            }
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=6) as resp:
                 if resp.status == 200:
-                    if len(caption or "") > 1024:
-                        _send_telegram_text(bot_token, chat_id, caption[1024:])
                     return True
         except urllib.error.HTTPError as e:
             err_body = ""
@@ -1563,9 +1570,63 @@ def _send_telegram_photo(bot_token, chat_id, caption="", raw_png_bytes=None, ima
                 err_body = e.read().decode("utf-8", errors="ignore")
             except Exception:
                 pass
-            logger.debug(f"📲 [Telegram 推播] 圖片直傳失敗: HTTP {e.code} {err_body}")
+            logger.debug(f"📲 [Telegram 推播] 文字發送失敗: HTTP {e.code} {err_body}")
+            break
         except Exception as e:
-            logger.debug(f"📲 [Telegram 推播] 圖片直傳失敗: {e}")
+            logger.debug(f"📲 [Telegram 推播] 文字發送嘗試 {attempt + 1} 失敗: {e}")
+            if attempt == 0:
+                time.sleep(0.5)
+    return False
+
+
+def _send_telegram_photo(bot_token, chat_id, caption="", raw_png_bytes=None, image_url=None):
+    """透過 Telegram Bot API 發送圖片（優先直傳原始二進制圖檔，備用支援外部圖片網址）"""
+    tg_base = os.environ.get("TELEGRAM_API_BASE", "").strip().rstrip("/") or "https://api.telegram.org"
+    caption_text = (caption or "")[:1024]
+
+    # 1. 優先以 multipart/form-data 直傳 raw_png_bytes（免上傳第三方圖床）
+    if raw_png_bytes:
+        for attempt in range(2):
+            try:
+                boundary = f"----TelegramBoundary{int(time.time() * 1000)}"
+                body = bytearray()
+                # chat_id
+                body.extend(f"--{boundary}\r\n".encode("utf-8"))
+                body.extend(f'Content-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n'.encode("utf-8"))
+                # caption
+                if caption_text:
+                    body.extend(f"--{boundary}\r\n".encode("utf-8"))
+                    body.extend(f'Content-Disposition: form-data; name="caption"\r\n\r\n{caption_text}\r\n'.encode("utf-8"))
+                # photo file
+                body.extend(f"--{boundary}\r\n".encode("utf-8"))
+                body.extend(b'Content-Disposition: form-data; name="photo"; filename="qrcode.png"\r\n')
+                body.extend(b'Content-Type: image/png\r\n\r\n')
+                body.extend(raw_png_bytes)
+                body.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+
+                req = urllib.request.Request(
+                    f"{tg_base}/bot{bot_token}/sendPhoto",
+                    data=bytes(body),
+                    headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                    method="POST"
+                )
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    if resp.status == 200:
+                        if len(caption or "") > 1024:
+                            _send_telegram_text(bot_token, chat_id, caption[1024:])
+                        return True
+            except urllib.error.HTTPError as e:
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", errors="ignore")
+                except Exception:
+                    pass
+                logger.debug(f"📲 [Telegram 推播] 圖片直傳失敗: HTTP {e.code} {err_body}")
+                break
+            except Exception as e:
+                logger.debug(f"📲 [Telegram 推播] 圖片直傳嘗試 {attempt + 1} 失敗: {e}")
+                if attempt == 0:
+                    time.sleep(0.5)
 
     # 2. 次選以 JSON 傳送公開圖片網址 image_url
     if image_url:
@@ -1758,25 +1819,34 @@ def record_felisa_message_processed(raw_text):
 
 
 def send_felisa_telegram_notification(text, raw_png_bytes=None):
-    """將 Felisa 的發言專門只傳送到 Telegram (嚴格不經 LINE API，不耗費 LINE 配額)"""
+    """將 Felisa 的發言傳送到 Telegram / Discord 等通道（非同步背景發送，絕不阻塞主掃描迴圈）"""
     tg_token, tg_chat_id = get_telegram_config()
-    if not tg_token or not tg_chat_id:
-        logger.warning("⚠️ [Felisa Telegram] 尚未設定 TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID，無法傳送")
+    discord_webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+
+    if not (tg_token and tg_chat_id) and not discord_webhook:
+        logger.debug("⚠️ [Felisa 通道] 未設定 Telegram 或 Discord，僅依賴本地桌面通知")
         return False
 
-    if raw_png_bytes:
-        ok = _send_telegram_photo(tg_token, tg_chat_id, caption=text, raw_png_bytes=raw_png_bytes)
-        if ok:
-            logger.info(f"📲 [Felisa Telegram] 圖片發送成功 (附帶說明: {text[:30]}...)")
-            return True
+    def _async_send():
+        # 1. 優先嘗試 Discord（若有設定）
+        if discord_webhook:
+            _send_discord_message(discord_webhook, text, raw_png_bytes)
 
-    ok = _send_telegram_text(tg_token, tg_chat_id, text)
-    if ok:
-        logger.info(f"📲 [Felisa Telegram] 文字訊息發送成功: {text[:40]}...")
-        return True
-    else:
-        logger.warning(f"📲 [Felisa Telegram] 文字發送失敗: {text[:40]}...")
-        return False
+        # 2. 嘗試 Telegram
+        if tg_token and tg_chat_id:
+            if raw_png_bytes:
+                ok = _send_telegram_photo(tg_token, tg_chat_id, caption=text, raw_png_bytes=raw_png_bytes)
+                if ok:
+                    logger.info(f"📲 [Felisa Telegram] 圖片發送成功 (附帶說明: {text[:30]}...)")
+                    return
+            ok = _send_telegram_text(tg_token, tg_chat_id, text)
+            if ok:
+                logger.info(f"📲 [Felisa Telegram] 文字訊息發送成功: {text[:40]}...")
+            else:
+                logger.warning(f"📲 [Felisa Telegram] 文字發送失敗: {text[:40]}...")
+
+    threading.Thread(target=_async_send, daemon=True).start()
+    return True
 
 
 def find_reply_separator_line(frame, y_min, y_max, min_x=None):
@@ -2186,6 +2256,7 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                             if ok:
                                 caption = "📢 【熊熊福利社】Felisa 傳送了圖片："
                                 logger.info("🖼️  [Felisa 圖片] 偵測到非紅包圖片，已截圖直傳 Telegram")
+                                show_macos_notification("📷 傳送了一張圖表或圖片", "📢 熊熊福利社 Felisa")
                                 send_felisa_telegram_notification(caption, raw_png_bytes=png_buf.tobytes())
                                 record_felisa_image_processed(crop)
 
@@ -2281,6 +2352,7 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                     continue
 
                 push_msg = f"📢 【熊熊福利社】Felisa 最新發言：\n\n💬 「{bubble_text}」"
+                show_macos_notification(f"💬 {bubble_text[:100]}", "📢 熊熊福利社 Felisa")
                 send_felisa_telegram_notification(push_msg)
                 record_felisa_message_processed(bubble_text)
 
@@ -2359,25 +2431,35 @@ def upload_png_to_public_host(png_bytes):
 
 def send_push_notification(text, image_url=None, raw_png_bytes=None):
     """
-    推播訊息發送器（支援 LINE 與 Telegram 雙通道）
+    推播訊息發送器（支援 macOS 桌面、Discord、LINE 與 Telegram 全通道）
+    - 本地即時發送 macOS 桌面橫幅與提示音（100% 零延遲保證）
+    - 支援 Discord Webhook 手機即時推播（免配額、極速穩定）
     - 預設優先使用 LINE
     - 當 LINE 本月額度耗盡 (HTTP 429) 時，自動切換至 Telegram (TG)
     - 次月 1 號自動切回 LINE
-    - 若僅設定 Telegram 亦可直接發送至 Telegram
     """
+    # 0. 本地 macOS 桌面即時通知（離線/斷網/額度耗盡時保底）
+    show_macos_notification(text[:120], "LINE 派網紅包")
+
+    discord_webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
     channel_token, user_id = get_line_config()
     tg_token, tg_chat_id = get_telegram_config()
 
+    has_discord = bool(discord_webhook)
     has_line = bool(channel_token and user_id)
     has_tg = bool(tg_token and tg_chat_id)
 
-    if not has_line and not has_tg:
+    if not has_line and not has_tg and not has_discord:
         return False
 
     def _push():
+        # 1. 支援 Discord Webhook
+        if has_discord:
+            _send_discord_message(discord_webhook, text, raw_png_bytes)
+
         line_exhausted = is_line_quota_exhausted()
 
-        # 1. 優先使用 LINE（若 LINE 額度未滿且已設定 LINE）
+        # 2. 優先使用 LINE（若 LINE 額度未滿且已設定 LINE）
         if has_line and not line_exhausted:
             success, is_quota, err = _send_line_push_raw(channel_token, user_id, text, image_url)
             if success:
@@ -2404,7 +2486,7 @@ def send_push_notification(text, image_url=None, raw_png_bytes=None):
                 logger.debug(f"📲 [LINE 推播] 發送失敗: {err}")
                 return False
 
-        # 2. LINE 額度已滿或僅設定 Telegram，改由 Telegram 發送
+        # 3. LINE 額度已滿或僅設定 Telegram，改由 Telegram 發送
         if has_tg:
             if line_exhausted:
                 logger.info(f"📲 [Telegram 推播 (LINE 額度滿)] 正在發送訊息: {text[:30]}...")
@@ -2416,7 +2498,8 @@ def send_push_notification(text, image_url=None, raw_png_bytes=None):
                 logger.warning("📲 [Telegram 推播] 發送失敗")
                 return False
         else:
-            logger.warning("⚠️ LINE 本月額度已用盡，且未設定 Telegram，訊息無法發送。")
+            if not has_discord:
+                logger.warning("⚠️ LINE 本月額度已用盡，且未設定 Telegram，訊息無法發送。")
             return False
 
     threading.Thread(target=_push, daemon=True).start()
@@ -3740,7 +3823,7 @@ def start_monitor():
                         notification_message = f"偵測到紅包（來自「{source_win}」）"
                         subprocess.run([
                             'osascript', '-e',
-                            f'display notification "{notification_message}" with title "{notification_title}"'
+                            f'display notification "{notification_message}" with title "{notification_title}" sound name "Ping"'
                         ], capture_output=True)
                         
                         # 使用系統預設瀏覽器開啟連結（優先嘗試 Safari，失敗則用預設）
