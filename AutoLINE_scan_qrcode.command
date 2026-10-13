@@ -989,21 +989,39 @@ def extract_pionex_cards_in_frame(frame):
 
 
 def _is_invalid_passphrase(code):
-    """檢查是否為無效密語（排除商標字、系統按鈕名等）"""
-    if not code:
+    """檢查是否為無效密語（排除純數字、商標字、系統按鈕名、合約交易對、常用英文單字等）"""
+    if not code or len(code) < 6:
         return True
-    c = code.lower()
-    if 'pionex' in c:  # 排除所有包含 pionex 的商標/Logo辨識字串 (如 PPIONEX, FPIONEX, PIONEX)
+    c = code.upper()
+    # 1. 純數字（通常為使用者 UID、日期、電話等，派網紅包代碼必定包含英文字母）
+    if c.isdigit():
         return True
-    if c in ['button', 'cancel', 'submit', 'delete', 'update', 'share', 'safari', 'chrome', 'keep', 'line']:
+    # 2. 排除所有包含 PIONEX 的商標/Logo字樣
+    if 'PIONEX' in c:
+        return True
+    # 3. 排除加密貨幣合約交易對 (例如 DOGEUSDT, LINKUSDT, PEPEUSDT, BTCUSDT)
+    if any(c.endswith(suf) for suf in ['USDT', 'USDC', 'BUSD', 'PERP', 'SWAP']):
+        return True
+    # 4. 排除常見英文單字、系統保留字與 UI 名稱
+    known_words = {
+        'TELEGRAM', 'FACEBOOK', 'INTERNET', 'PASSWORD', 'DOWNLOAD', 'REGISTER', 'SECURITY',
+        'CONTRACT', 'EXCHANGE', 'POSITION', 'LEVERAGE', 'TRANSFER', 'WITHDRAW', 'ETHEREUM',
+        'SCHEDULE', 'RESPONSE', 'ACTIVITY', 'BENCHMARK', 'TERMINAL', 'SOFTWARE', 'SETTINGS',
+        'CATEGORY', 'OVERVIEW', 'FEEDBACK', 'CONTINUE', 'DATABASE', 'LANGUAGE', 'KEYBOARD',
+        'STICKERS', 'DISPATCH', 'RECEIVED', 'FINISHED', 'COMPLETE', 'BREAKOUT', 'TRADINGV',
+        'BUTTON', 'CANCEL', 'SUBMIT', 'DELETE', 'UPDATE', 'SHARE', 'SAFARI', 'CHROME',
+        'LINEUSER', 'OFFICIAL', 'REMINDER', 'QUESTION', 'TOMORROW', 'YESTERDAY'
+    }
+    if c in known_words:
         return True
     return False
 
 
 def extract_pionex_passphrases(items):
-    """從 Vision OCR 辨識結果中提取純文字聊天訊息的 Pionex 紅包密語（如「密語：DFU2N2KV」、「複製紅包密語 YYRE6DMA」）。
-    注意：新版紅包圖片卡片由 extract_pionex_cards_in_frame 獨立進行橘色卡片輪廓定位辨識。
-    此處嚴格僅比對單行明確包含「密語/暗號」關鍵字之文字訊息，不再做全視窗模糊空間湊對，避免將暱稱、商標誤判為密語。
+    """從 Vision OCR 辨識結果中提取純文字聊天訊息的 Pionex 紅包密語。
+    支援模式：
+    1. 明確包含「密語/暗號」關鍵字之文字訊息（如「密語：DFU2N2KV」、「複製紅包密語 YYRE6DMA」）
+    2. 群友直接發送 8 字元獨立密語代碼（如直接傳「X4CSGVQC」、「AJQ9ZAXF」，或「紅包 X4CSGVQC」）
     回傳 set of passphrases（大寫）。
     """
     import re
@@ -1023,14 +1041,30 @@ def extract_pionex_passphrases(items):
         r'(?:密[語语碼码]|暗[號号])\s*[\s:：【\[\(\"\'「『是為为=-]*([A-Za-z0-9]{6,12})',
     ]
 
-    # 嚴格單行逐一比對（關鍵字與代碼必須在同一行文字內）
+    # 1. 關鍵字模式：比對包含「密語/暗號」的訊息
     for it in formatted:
-        t = it['text'].strip()
+        t = it.get('text', '').strip()
         for p in strict_single_line_patterns:
             for m in re.finditer(p, t, re.IGNORECASE):
                 code = m.group(1).strip().upper()
                 if len(code) >= 6 and not _is_invalid_passphrase(code):
                     passphrases.add(code)
+
+    # 2. 直接密語模式：比對直接發送的 8 字元英數代碼（長度 <= 40 之簡短發言）
+    # 支援獨立氣泡、引號包覆、或前後夾帶簡短文字如「領 X4CSGVQC」、「X4CSGVQC 快搶」
+    standalone_token_pattern = re.compile(r'(?<![A-Za-z0-9])([A-Za-z0-9]{8})(?![A-Za-z0-9])')
+    for it in formatted:
+        t = it.get('text', '').strip()
+        # 避開頂部視窗標題與底部輸入框
+        if 'y' in it and (it['y'] < 0.05 or it['y'] > 0.95):
+            continue
+        # 限制在一般聊天氣泡短句 (<= 40 字元)，避免在超長文章中誤抓子字串
+        if 8 <= len(t) <= 40:
+            for m in standalone_token_pattern.finditer(t):
+                code = m.group(1).strip().upper()
+                if not _is_invalid_passphrase(code):
+                    passphrases.add(code)
+                    logger.info(f"   🎯 偵測到直接發送的 8 字元紅包密語: 「{code}」（原始文字: 「{t}」）")
 
     # 優先保留 8 字元標準密語
     has_8 = {p for p in passphrases if len(p) == 8}
