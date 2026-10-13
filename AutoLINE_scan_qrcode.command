@@ -2016,16 +2016,12 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
 
         items.sort(key=lambda it: it["y"])
 
-        # 動態測定聊天室發言者抬頭的基準左側欄座標 (嚴格限定在大頭貼右側 8% ~ 18% 寬度區間，杜絕任何引用縮排誤判)
-        left_x_candidates = [
-            it["x"] for it in items
-            if int(0.08 * fw) <= it["x"] <= int(0.18 * fw) and 0.06 <= it["rel_y"] <= 0.92
-        ]
-        base_x = min(left_x_candidates) if left_x_candidates else int(0.14 * fw)
-
         def _is_toolbar_noise(t):
             clean = re.sub(r'[^\w\u4e00-\u9fa5]', '', str(t).lower())
             if not clean:
+                return False
+            # 純數字（如已讀數 933、訊息序號等）絕非圖片工具列
+            if clean.isdigit():
                 return False
             if len(clean) <= 25:
                 # 獨特工具列特徵關鍵字
@@ -2040,10 +2036,12 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                     return True
                 if '分享' in clean and any(k in clean for k in ['另存', '新檔', '另仔', '儲存', 'keep', '筆記', '筆言', '傳送']):
                     return True
-                # 若整段文字的所有字元均 100% 來自工具列碎字庫
-                chars_left = re.sub(r'[另存新檔仔儲者傳送至keep筆言een分享v1234567890\s\W]', '', clean)
-                if len(chars_left) == 0:
-                    return True
+                # 若含有工具列核心字且其餘字元均為雜湊碎字
+                has_core = any(k in clean for k in ['另', '存', '檔', '仔', '儲', '者', 'keep', '筆', '享', '送'])
+                if has_core:
+                    chars_left = re.sub(r'[另存新檔仔儲者傳送至keep筆言een分享v1234567890\s\W]', '', clean)
+                    if len(chars_left) == 0:
+                        return True
             return False
 
         def _is_chat_noise(t, rx):
@@ -2072,14 +2070,29 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                 return True
             return False
 
+        # 動態測定聊天室發言者抬頭的基準左側欄座標 (排除公告橫幅、長文字與雜訊，取最常出現的對齊欄位)
+        left_x_candidates = [
+            it["x"] for it in items
+            if int(0.08 * fw) <= it["x"] <= int(0.18 * fw)
+            and 0.08 <= it["rel_y"] <= 0.88
+            and len(it["text"].strip()) <= 16
+            and not _is_chat_noise(it["text"].strip(), it["rel_x"])
+            and not _is_toolbar_noise(it["text"].strip())
+        ]
+        if left_x_candidates:
+            from collections import Counter
+            base_x = Counter(left_x_candidates).most_common(1)[0][0]
+        else:
+            base_x = int(0.14 * fw)
+
         def _is_sender_header(it):
             t = it["text"].strip()
             rx, ry = it["rel_x"], it["rel_y"]
             # 發言者抬頭必定在左側欄位 (rx <= 0.18)，絕對不會是氣泡內縮引用 (rx > 0.20)
             if rx > 0.18 or ry < 0.06 or ry > 0.92:
                 return False
-            # 發言者姓名抬頭必定對齊聊天室左側基準線 (base_x +/- 14px)
-            if abs(it["x"] - base_x) > 14:
+            # 發言者姓名抬頭必定對齊聊天室左側基準線 (base_x +/- 22px，杜絕內縮引用 dx>=80px)
+            if abs(it["x"] - base_x) > 22:
                 return False
             if len(t) < 1 or len(t) > 30:
                 return False
