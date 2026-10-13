@@ -324,10 +324,10 @@ def _start_dismiss_daemon():
         while True:
             _silently_dismiss_sequoia_dialog()
             count += 1
-            if count >= 3600:  # 每小時維護重設一次計數，不殺死 replayd 避免引起重連彈窗
+            if count >= 120:  # 每小時維護重設一次計數，不殺死 replayd 避免引起重連彈窗
                 extend_screencapture_approval()
                 count = 0
-            time.sleep(1.0)
+            time.sleep(30.0)
     threading.Thread(target=_loop, daemon=True).start()
 
 
@@ -757,8 +757,13 @@ _window_frame_sigs = {}
 
 
 def _frame_unchanged(window_id, frame):
+    # 排除頂部標題列 (前 6%) 與底部輸入框/工具列 (後 14%)，避免游標閃爍 (cursor blink) 導致無效高頻觸發 OCR
+    h = frame.shape[0]
+    y1 = int(h * 0.06)
+    y2 = int(h * 0.86)
+    chat_region = frame[y1:y2] if (y2 - y1) > 100 else frame
     # 取樣 8x8 格點比對，精確偵測新訊息氣泡與 QR Code
-    sig = frame[::8, ::8].tobytes()
+    sig = chat_region[::8, ::8].tobytes()
     if _window_frame_sigs.get(window_id) == sig:
         return True
     _window_frame_sigs[window_id] = sig
@@ -1103,7 +1108,55 @@ def extract_pionex_passphrases(items):
     return passphrases
 
 
-def detect_text_links(frame):
+def run_vision_ocr(frame):
+    """對截圖執行一次性 Vision OCR，回傳結構化文字與位置列表供對話監控與紅包密語提取共用"""
+    if not _VISION_AVAILABLE or frame is None:
+        return []
+    fh, fw = frame.shape[:2]
+    if fh < 100 or fw < 200:
+        return []
+    try:
+        ok, png_buf = cv2.imencode(".png", frame)
+        if not ok:
+            return []
+        import Foundation
+        from Vision import VNRecognizeTextRequest, VNImageRequestHandler
+
+        png_data = Foundation.NSData.dataWithBytes_length_(png_buf.tobytes(), len(png_buf))
+        request = VNRecognizeTextRequest.alloc().init()
+        request.setRecognitionLevel_(0)  # Accurate
+        request.setUsesLanguageCorrection_(True)
+        request.setRecognitionLanguages_(['zh-Hant', 'zh-Hans', 'en-US'])
+        handler = VNImageRequestHandler.alloc().initWithData_options_(png_data, None)
+        success = handler.performRequests_error_([request], None)
+        if not success:
+            return []
+        results = request.results() or []
+        items = []
+        for obs in results:
+            cands = obs.topCandidates_(1)
+            if not cands:
+                continue
+            txt = cands[0].string().strip()
+            bb = obs.boundingBox()
+            px_x = int(bb.origin.x * fw)
+            px_y = int((1.0 - (bb.origin.y + bb.size.height)) * fh)
+            px_w = int(bb.size.width * fw)
+            px_h = int(bb.size.height * fh)
+            items.append({
+                "text": txt,
+                "x": px_x, "y": px_y, "w": px_w, "h": px_h,
+                "rel_x": bb.origin.x, "rel_y": bb.origin.y,
+                "rel_w": bb.size.width, "rel_h": bb.size.height,
+            })
+        items.sort(key=lambda it: it["y"])
+        return items
+    except Exception as e:
+        logger.debug(f"Vision OCR 例外: {e}")
+        return []
+
+
+def detect_text_links(frame, ocr_items=None):
     """用 Vision OCR 與卡片視覺辨識偵測 LINE 視窗截圖中的 Pionex 紅包文字連結與密語卡片，回傳 URL 列表。
     直接重用已截取的畫面（numpy BGR），避免重複截圖。"""
     if not _VISION_AVAILABLE or frame is None:
@@ -1121,40 +1174,20 @@ def detect_text_links(frame):
             logger.info(f"   🎴 卡片視覺辨識偵測到紅包密語: 「{code}」 -> {passphrase_url}")
             found_urls.append(passphrase_url)
 
-        # 1. 執行全視窗文字 OCR（辨識一般文字訊息連結、文字密語）
-        ok, png_buf = cv2.imencode(".png", frame)
-        if not ok:
-            return list(dict.fromkeys(found_urls))
-        import Foundation
-        png_data = Foundation.NSData.dataWithBytes_length_(png_buf.tobytes(), len(png_buf))
-
-        request = VNRecognizeTextRequest.alloc().init()
-        request.setRecognitionLevel_(0)  # 0 = Accurate，精準辨識中英文字
-        request.setUsesLanguageCorrection_(False)
-        request.setRecognitionLanguages_(['zh-Hant', 'zh-Hans', 'en-US'])
-        handler = VNImageRequestHandler.alloc().initWithData_options_(png_data, None)
-        success = handler.performRequests_error_([request], None)
-        if not success:
-            return list(dict.fromkeys(found_urls))
-        results = request.results()
-        if not results:
-            return list(dict.fromkeys(found_urls))
-
+        # 1. 取得全視窗文字 OCR（若已提供 ocr_items 則零開銷重用）
+        if ocr_items is None:
+            ocr_items = run_vision_ocr(frame)
         obs_items = []
         raw_texts = []
-        for obs in results:
-            candidates = obs.topCandidates_(1)
-            if candidates:
-                txt = candidates[0].string()
-                bb = obs.boundingBox()
-                obs_items.append({
-                    "text": txt,
-                    "x": bb.origin.x,
-                    "y": bb.origin.y,
-                    "w": bb.size.width,
-                    "h": bb.size.height,
-                })
-                raw_texts.append(txt)
+        for it in ocr_items:
+            obs_items.append({
+                "text": it["text"],
+                "x": it["rel_x"],
+                "y": it["rel_y"],
+                "w": it["rel_w"],
+                "h": it["rel_h"],
+            })
+            raw_texts.append(it["text"])
 
         fh, fw = frame.shape[:2]
 
@@ -2024,7 +2057,7 @@ def crop_line_image_card(frame, y_top_limit, tb_item, time_item=None):
         return None, None
 
 
-def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利社—交流群"):
+def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利社—交流群", ocr_items=None):
     """
     針對熊熊福利社聊天室視窗，深度解析 LINE 對話氣泡與圖片：
     1. 透過 Vision OCR 精準定位發言者抬頭 Felisa (動態對齊左側起始欄)
@@ -2042,46 +2075,9 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
         if fh < 100 or fw < 200:
             return
 
-        ok, png_buf = cv2.imencode(".png", frame)
-        if not ok:
+        items = ocr_items if ocr_items is not None else run_vision_ocr(frame)
+        if not items:
             return
-
-        import Foundation
-        from Vision import VNRecognizeTextRequest, VNImageRequestHandler
-
-        png_data = Foundation.NSData.dataWithBytes_length_(png_buf.tobytes(), len(png_buf))
-        request = VNRecognizeTextRequest.alloc().init()
-        request.setRecognitionLevel_(0)  # Accurate
-        request.setUsesLanguageCorrection_(True)
-        request.setRecognitionLanguages_(['zh-Hant', 'zh-Hans', 'en-US'])
-        handler = VNImageRequestHandler.alloc().initWithData_options_(png_data, None)
-        success = handler.performRequests_error_([request], None)
-        if not success:
-            return
-
-        results = request.results() or []
-        if not results:
-            return
-
-        items = []
-        for obs in results:
-            cands = obs.topCandidates_(1)
-            if not cands:
-                continue
-            txt = cands[0].string().strip()
-            bb = obs.boundingBox()
-            px_x = int(bb.origin.x * fw)
-            px_y = int((1.0 - (bb.origin.y + bb.size.height)) * fh)
-            px_w = int(bb.size.width * fw)
-            px_h = int(bb.size.height * fh)
-            items.append({
-                "text": txt,
-                "x": px_x, "y": px_y, "w": px_w, "h": px_h,
-                "rel_x": bb.origin.x, "rel_y": bb.origin.y,
-                "rel_w": bb.size.width, "rel_h": bb.size.height,
-            })
-
-        items.sort(key=lambda it: it["y"])
 
         def _is_toolbar_noise(t):
             clean = re.sub(r'[^\w\u4e00-\u9fa5]', '', str(t).lower())
@@ -3714,17 +3710,20 @@ def start_monitor():
                         if _frame_unchanged(window_id, frame):
                             continue
 
+                        # 單一影格只執行一次 Vision OCR，由對話氣泡監控與密語偵測共用
+                        ocr_items = run_vision_ocr(frame)
+
                         # 針對「熊熊福利社」聊天室，專屬監控 Felisa 對話氣泡與圖表，只傳送到 Telegram
                         if getattr(args, "felisa_monitor", True) and is_target_felisa_window(win_name):
-                            check_and_forward_felisa_messages(frame, win_name)
+                            check_and_forward_felisa_messages(frame, win_name, ocr_items=ocr_items)
 
                         # 使用增強的 QR code 偵測
                         urls = detect_qrcodes(frame, save_debug=save_debug_next)
                         for u in urls:
                             current_urls[u] = win_name
 
-                        # OCR 偵測文字連結與密語（重用同一張截圖）
-                        text_urls = detect_text_links(frame)
+                        # OCR 偵測文字連結與密語（共用 ocr_items，零多餘 OCR 耗能）
+                        text_urls = detect_text_links(frame, ocr_items=ocr_items)
                         for u in text_urls:
                             current_urls[u] = win_name
                         
@@ -3871,7 +3870,7 @@ def start_monitor():
                     )
                     break
 
-            time.sleep(0.2)
+            time.sleep(0.35)
     except KeyboardInterrupt:
         logger.info("\n🛑 監控已停止。")
         logger.info(f"📊 總共處理了 {len(processed_urls)} 個 QR codes")
