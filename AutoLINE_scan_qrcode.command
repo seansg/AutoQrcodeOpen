@@ -300,7 +300,7 @@ def _silently_dismiss_sequoia_dialog():
                                     end try
                                     repeat with b in btnList
                                         set bName to (name of b as string)
-                                        if (bName contains "允許" or bName contains "Allow" or bName contains "保留" or bName contains "Keep") then
+                                        if (bName is "好" or bName is "OK" or bName contains "好" or bName contains "OK" or bName contains "允許" or bName contains "Allow" or bName contains "保留" or bName contains "Keep" or bName is "關閉" or bName is "Close") then
                                             click b
                                             exit repeat
                                         end if
@@ -1316,30 +1316,63 @@ def extract_pionex_url(ocr_texts):
     return None
 
 
+_dismiss_dialog_lock = threading.Lock()
+
+
 def dismiss_system_dialogs():
     """自動關閉系統錯誤對話框（如無法連接 SeaniPad）與授權對話框（如「允許略過系統私密視窗選擇器」）"""
+    global _claiming_in_progress
+    if _claiming_in_progress or not _dismiss_dialog_lock.acquire(blocking=False):
+        return
+
     try:
-        script = '''
+        candidates = ["UserNotificationCenter", "CoreServicesUIAgent", "SecurityAgent", "NotificationCenter"]
+        pattern = "|".join(candidates)
+        running_targets = []
+        try:
+            res = subprocess.run(["pgrep", "-l", "-f", pattern], capture_output=True, text=True, timeout=1)
+            if res.stdout:
+                for c in candidates:
+                    if c in res.stdout:
+                        running_targets.append(c)
+        except Exception:
+            running_targets = candidates
+
+        if not running_targets:
+            return
+
+        plist_str = ", ".join([f'"{p}"' for p in running_targets])
+        script = f'''
         tell application "System Events"
-            set resList to {}
-            repeat with pName in {"UserNotificationCenter", "CoreServicesUIAgent", "SecurityAgent"}
-                if exists (process pName) then
-                    tell process pName
-                        repeat with w in (every window)
+            set resList to {{}}
+            repeat with pName in {{{plist_str}}}
+                tell process pName
+                    repeat with w in (every window)
+                        try
+                            set wTitle to (name of w)
+                            set btnList to {{}}
                             try
-                                set wTitle to (name of w)
-                                repeat with b in (every button of w)
-                                    set bName to (name of b)
-                                    if bName is "允許" or bName is "Allow" or bName is "好" or bName is "OK" then
+                                set btnList to btnList & (every button of w)
+                            end try
+                            try
+                                set btnList to btnList & (every button of every sheet of w)
+                            end try
+                            try
+                                set btnList to btnList & (every button of every group of w)
+                            end try
+                            repeat with b in btnList
+                                try
+                                    set bName to (name of b as string)
+                                    if (bName is "好" or bName is "OK" or bName contains "好" or bName contains "OK" or bName contains "允許" or bName contains "Allow" or bName contains "保留" or bName contains "Keep" or bName is "關閉" or bName is "Close") then
                                         click b
                                         set end of resList to (pName & "|" & wTitle & "|" & bName)
                                         exit repeat
                                     end if
-                                end repeat
-                            end try
-                        end repeat
-                    end tell
-                end if
+                                end try
+                            end repeat
+                        end try
+                    end repeat
+                end tell
             end repeat
             return resList
         end tell
@@ -1357,8 +1390,10 @@ def dismiss_system_dialogs():
                 wTitle = parts[1].strip() if len(parts) > 1 and parts[1].strip() else "系統提示"
                 bName = parts[2].strip() if len(parts) > 2 else "確認"
                 logger.info(f"🛡️  已自動處理系統彈窗: [{pName}] 「{wTitle}」（點擊「{bName}」）")
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug(f"關閉系統對話框異常: {e}")
+    finally:
+        _dismiss_dialog_lock.release()
 
 
 _notification_state_lock = threading.Lock()
@@ -3606,6 +3641,7 @@ def start_monitor():
     last_refresh_time = start_time - args.refresh_interval  # 啟動時立即刷新一次
     last_dismiss_time = start_time - 5  # 啟動時立即檢查一次
     dismiss_system_dialogs()
+    last_dismiss_time = time.monotonic()
     last_heartbeat_time = start_time  # 記錄上次發送心跳時間
     save_debug_next = True  # 第一次儲存調試影像
     consecutive_failures = 0  # 連續失敗次數
@@ -3682,6 +3718,11 @@ def start_monitor():
                     if get_system_idle_time() > IDLE_THRESHOLD:
                         last_refresh_time = time.monotonic()
                         threading.Thread(target=activate_line_for_refresh, daemon=True).start()
+
+                # 定期檢查並關閉系統彈窗（背景執行緒執行，不阻塞主迴圈）
+                if current_time - last_dismiss_time >= 5 and not _claiming_in_progress:
+                    last_dismiss_time = current_time
+                    threading.Thread(target=dismiss_system_dialogs, daemon=True).start()
 
 
                 frames = get_line_window_image()
