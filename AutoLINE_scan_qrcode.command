@@ -999,8 +999,10 @@ def _is_invalid_passphrase(code):
     # 2. 排除所有包含 PIONEX 的商標/Logo字樣
     if 'PIONEX' in c:
         return True
-    # 3. 排除加密貨幣合約交易對 (例如 DOGEUSDT, LINKUSDT, PEPEUSDT, BTCUSDT)
+    # 3. 排除加密貨幣合約交易對 (例如 DOGEUSDT, LINKUSDT, PEPEUSDT, BTCUSDT) 或 1000 開頭合約 (1000PEPE, 1000SATS)
     if any(c.endswith(suf) for suf in ['USDT', 'USDC', 'BUSD', 'PERP', 'SWAP']):
+        return True
+    if c.startswith('1000'):
         return True
     # 4. 排除常見英文單字、系統保留字與 UI 名稱
     known_words = {
@@ -1010,11 +1012,37 @@ def _is_invalid_passphrase(code):
         'CATEGORY', 'OVERVIEW', 'FEEDBACK', 'CONTINUE', 'DATABASE', 'LANGUAGE', 'KEYBOARD',
         'STICKERS', 'DISPATCH', 'RECEIVED', 'FINISHED', 'COMPLETE', 'BREAKOUT', 'TRADINGV',
         'BUTTON', 'CANCEL', 'SUBMIT', 'DELETE', 'UPDATE', 'SHARE', 'SAFARI', 'CHROME',
-        'LINEUSER', 'OFFICIAL', 'REMINDER', 'QUESTION', 'TOMORROW', 'YESTERDAY'
+        'LINEUSER', 'OFFICIAL', 'REMINDER', 'QUESTION', 'TOMORROW', 'YESTERDAY',
+        'RUSTDESK', 'PROJECTS', 'PLATFORM', 'BINANCE', 'ZHAOLINN', 'FRIENDS'
     }
     if c in known_words:
         return True
     return False
+
+
+def _is_valid_standalone_passphrase(raw_token):
+    """驗證獨立發送（未帶「密語/暗號」關鍵字）的 8 字元代碼是否為合法的 Pionex 密語。"""
+    if not raw_token or len(raw_token) != 8:
+        return False
+    code = raw_token.upper()
+    if _is_invalid_passphrase(code):
+        return False
+    has_digit = any(c.isdigit() for c in code)
+    has_alpha = any(c.isalpha() for c in code)
+    # 派網隨機紅包代碼絕大多數為英數混合；若有數字，必須同時包含字母（排除純數字 UID、日期）
+    if has_digit:
+        if not has_alpha:
+            return False
+        # 排除 iPhone11 ~ iPhone16 等電子產品型號
+        if code.startswith('IPHONE') or code.startswith('XIAOMI') or code.startswith('GALAXY'):
+            return False
+        return True
+    # 若為純英文字母（完全無數字）：
+    # 排除一般聊天中的小寫或首字大寫英文單字、拼音暱稱（如 rustdesk, Projects, zhaolinn）
+    # 僅當原始字串全為大寫 (raw_token.isupper())，且非已知單字時才允許
+    if not raw_token.isupper():
+        return False
+    return True
 
 
 def extract_pionex_passphrases(items):
@@ -1058,11 +1086,15 @@ def extract_pionex_passphrases(items):
         # 避開頂部視窗標題與底部輸入框
         if 'y' in it and (it['y'] < 0.05 or it['y'] > 0.95):
             continue
+        # 避開已包含網址的訊息行
+        if 'http://' in t or 'https://' in t or 'www.' in t:
+            continue
         # 限制在一般聊天氣泡短句 (<= 40 字元)，避免在超長文章中誤抓子字串
         if 8 <= len(t) <= 40:
             for m in standalone_token_pattern.finditer(t):
-                code = m.group(1).strip().upper()
-                if not _is_invalid_passphrase(code):
+                raw_code = m.group(1).strip()
+                if _is_valid_standalone_passphrase(raw_code):
+                    code = raw_code.upper()
                     passphrases.add(code)
                     logger.info(f"   🎯 偵測到直接發送的 8 字元紅包密語: 「{code}」（原始文字: 「{t}」）")
 
