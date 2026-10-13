@@ -1013,7 +1013,7 @@ def _is_invalid_passphrase(code):
         'STICKERS', 'DISPATCH', 'RECEIVED', 'FINISHED', 'COMPLETE', 'BREAKOUT', 'TRADINGV',
         'BUTTON', 'CANCEL', 'SUBMIT', 'DELETE', 'UPDATE', 'SHARE', 'SAFARI', 'CHROME',
         'LINEUSER', 'OFFICIAL', 'REMINDER', 'QUESTION', 'TOMORROW', 'YESTERDAY',
-        'RUSTDESK', 'PROJECTS', 'PLATFORM', 'BINANCE', 'ZHAOLINN', 'FRIENDS'
+        'RUSTDESK', 'PROJECTS', 'PLATFORM', 'BINANCE', 'ZHAOLINN', 'FRIENDS', 'TERMDOCK'
     }
     if c in known_words:
         return True
@@ -1027,20 +1027,16 @@ def _is_valid_standalone_passphrase(raw_token):
     code = raw_token.upper()
     if _is_invalid_passphrase(code):
         return False
-    has_digit = any(c.isdigit() for c in code)
-    has_alpha = any(c.isalpha() for c in code)
-    # 派網隨機紅包代碼絕大多數為英數混合；若有數字，必須同時包含字母（排除純數字 UID、日期）
-    if has_digit:
-        if not has_alpha:
-            return False
-        # 排除 iPhone11 ~ iPhone16 等電子產品型號
-        if code.startswith('IPHONE') or code.startswith('XIAOMI') or code.startswith('GALAXY'):
-            return False
-        return True
-    # 若為純英文字母（完全無數字）：
-    # 排除一般聊天中的小寫或首字大寫英文單字、拼音暱稱（如 rustdesk, Projects, zhaolinn）
-    # 僅當原始字串全為大寫 (raw_token.isupper())，且非已知單字時才允許
-    if not raw_token.isupper():
+    # 派網隨機紅包代碼絕不以多個零開頭（排除小數價格如 0.000...、序號或十六進位 000001E5）
+    if code.startswith('00'):
+        return False
+    digits_count = sum(1 for c in code if c.isdigit())
+    letters_count = sum(1 for c in code if c.isalpha())
+    # 派網標準獨立密語必為英數混合（至少 1 個數字，且至少 2 個英文字母，避免 7 數字 + 1 OCR 錯字如 000O4022）
+    if not (1 <= digits_count <= 6 and 2 <= letters_count <= 7):
+        return False
+    # 排除常見 3C 型號
+    if code.startswith('IPHONE') or code.startswith('XIAOMI') or code.startswith('GALAXY'):
         return False
     return True
 
@@ -1080,7 +1076,8 @@ def extract_pionex_passphrases(items):
 
     # 2. 直接密語模式：比對直接發送的 8 字元英數代碼（長度 <= 40 之簡短發言）
     # 支援獨立氣泡、引號包覆、或前後夾帶簡短文字如「領 X4CSGVQC」、「X4CSGVQC 快搶」
-    standalone_token_pattern = re.compile(r'(?<![A-Za-z0-9])([A-Za-z0-9]{8})(?![A-Za-z0-9])')
+    # 嚴格排除小數點、貨幣符號、數值運算符等前後相連之數值字串（例如 0.00004022）
+    standalone_token_pattern = re.compile(r'(?<![A-Za-z0-9.,$%¥€฿+\-\/])([A-Za-z0-9]{8})(?![A-Za-z0-9.,%])')
     for it in formatted:
         t = it.get('text', '').strip()
         # 避開頂部視窗標題與底部輸入框
