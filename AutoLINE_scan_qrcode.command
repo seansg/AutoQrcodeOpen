@@ -1009,7 +1009,11 @@ def _is_invalid_passphrase(code):
         return True
     if c.startswith('1000'):
         return True
-    # 4. 排除常見英文單字、系統保留字與 UI 名稱
+    # 4. 排除時間單位與時間計數組合（例如 8MINUTES, 5MINUTES, 24HOURS, 10DAYS, 30SECS）
+    import re as _re
+    if _re.match(r'^\d+(?:SECOND|MINUTE|HOUR|DAY|WEEK|MONTH|YEAR|SEC|MIN|HR)S?$', c):
+        return True
+    # 5. 排除常見英文單字、系統保留字與 UI 名稱
     known_words = {
         'TELEGRAM', 'FACEBOOK', 'INTERNET', 'PASSWORD', 'DOWNLOAD', 'REGISTER', 'SECURITY',
         'CONTRACT', 'EXCHANGE', 'POSITION', 'LEVERAGE', 'TRANSFER', 'WITHDRAW', 'ETHEREUM',
@@ -1017,7 +1021,8 @@ def _is_invalid_passphrase(code):
         'CATEGORY', 'OVERVIEW', 'FEEDBACK', 'CONTINUE', 'DATABASE', 'LANGUAGE', 'KEYBOARD',
         'STICKERS', 'DISPATCH', 'RECEIVED', 'FINISHED', 'COMPLETE', 'BREAKOUT', 'TRADINGV',
         'BUTTON', 'CANCEL', 'SUBMIT', 'DELETE', 'UPDATE', 'SHARE', 'SAFARI', 'CHROME',
-        'LINEUSER', 'OFFICIAL', 'REMINDER', 'QUESTION', 'TOMORROW', 'YESTERDAY',
+        'LINEUSER', 'OFFICIAL', 'REMINDER', 'QUESTION', 'TOMORROW', 'YESTERDAY', 'MINUTES',
+        'SECONDS', 'WELCOME', 'MORNING', 'EVENING',
         'RUSTDESK', 'PROJECTS', 'PLATFORM', 'BINANCE', 'ZHAOLINN', 'FRIENDS', 'TERMDOCK'
     }
     if c in known_words:
@@ -1093,6 +1098,9 @@ def extract_pionex_passphrases(items):
             continue
         # 限制在一般聊天氣泡短句 (<= 40 字元)，避免在超長文章中誤抓子字串
         if 8 <= len(t) <= 40:
+            # 排除社群動態、討論區的時間戳記描述 (如 "8minutes ago", "2 hours ago", "yesterday", "just now")
+            if re.search(r'\b(?:ago|yesterday|tomorrow|just now)\b', t, re.IGNORECASE):
+                continue
             for m in standalone_token_pattern.finditer(t):
                 raw_code = m.group(1).strip()
                 if _is_valid_standalone_passphrase(raw_code):
@@ -3258,7 +3266,7 @@ def click_via_javascript(browser_name, button_type, target_url=""):
 
             let isFinished = allEls.some(e => {
                 let t = (e.innerText || '').trim();
-                return t.includes('紅包已經領完') || t.includes('下次請早') || t.includes('已被搶光') || t.includes('被搶光') || t.includes('手慢了') || t.includes('紅包已搶光') || t.includes('紅包已領完') || t.includes('密語無效') || t.includes('紅包不存在');
+                return t.includes('紅包已經領完') || t.includes('下次請早') || t.includes('已被搶光') || t.includes('被搶光') || t.includes('手慢了') || t.includes('紅包已搶光') || t.includes('紅包已領完') || t.includes('密語無效') || t.includes('紅包不存在') || t.includes('口令錯誤') || t.includes('密語錯誤') || t.includes('暗號錯誤') || t.includes('無效口令') || t.includes('找不到該紅包') || t.includes('找不到紅包');
             });
             if (isFinished) return 'already_finished';
 
