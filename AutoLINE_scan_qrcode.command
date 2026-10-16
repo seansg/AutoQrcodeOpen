@@ -752,6 +752,10 @@ def preprocess_image(frame):
     return processed_frames
 
 
+# 全域已處理 Tokens 與 URLs，供全視窗與各模組共用快取（杜絕重複執行昂貴的 OCR 與模板比對）
+_global_processed_tokens = set()
+_global_processed_urls = set()
+
 # 各視窗上次畫面簽章：畫面沒變就跳過 QR/OCR 偵測（偵測比截圖貴一個數量級）
 _window_frame_sigs = {}
 
@@ -763,10 +767,14 @@ def _frame_unchanged(window_id, frame):
     y2 = int(h * 0.86)
     chat_region = frame[y1:y2] if (y2 - y1) > 100 else frame
     # 取樣 8x8 格點比對，精確偵測新訊息氣泡與 QR Code
-    sig = chat_region[::8, ::8].tobytes()
-    if _window_frame_sigs.get(window_id) == sig:
-        return True
-    _window_frame_sigs[window_id] = sig
+    sig = chat_region[::8, ::8]
+    old_sig = _window_frame_sigs.get(window_id)
+    if old_sig is not None and old_sig.shape == sig.shape:
+        # 容忍極小微小雜訊 (小於 25 個採樣點變動視為未變，杜絕亞像素渲染、輕微抗鋸齒引發的高頻無效 OCR)
+        diff = np.abs(sig.astype(np.int16) - old_sig.astype(np.int16))
+        if np.sum(np.any(diff > 10, axis=2)) < 25:
+            return True
+    _window_frame_sigs[window_id] = sig.copy()
     return False
 
 
@@ -994,7 +1002,7 @@ def extract_pionex_cards_in_frame(frame):
 
 
 def _is_invalid_passphrase(code):
-    """檢查是否為無效密語（排除純數字、商標字、系統按鈕名、合約交易對、常用英文單字等）"""
+    """檢查是否為無效密語（排除純數字、商標字、系統按鈕名、合約交易對、常用英文單字、常見人名等）"""
     if not code or len(code) < 6:
         return True
     c = code.upper()
@@ -1023,9 +1031,14 @@ def _is_invalid_passphrase(code):
         'BUTTON', 'CANCEL', 'SUBMIT', 'DELETE', 'UPDATE', 'SHARE', 'SAFARI', 'CHROME',
         'LINEUSER', 'OFFICIAL', 'REMINDER', 'QUESTION', 'TOMORROW', 'YESTERDAY', 'MINUTES',
         'SECONDS', 'WELCOME', 'MORNING', 'EVENING',
-        'RUSTDESK', 'PROJECTS', 'PLATFORM', 'BINANCE', 'ZHAOLINN', 'FRIENDS', 'TERMDOCK'
+        'RUSTDESK', 'PROJECTS', 'PLATFORM', 'BINANCE', 'ZHAOLINN', 'FRIENDS', 'TERMDOCK',
+        'PISCOTT', '9PISCOTT'
     }
     if c in known_words:
+        return True
+    # 排除常見英文人名與字尾 (如 Scott, Peter, David 等，派網隨機代碼不包含常見英文名)
+    common_names = ['SCOTT', 'PETER', 'DAVID', 'JAMES', 'CHRIS', 'BRIAN', 'KEVIN', 'JASON', 'FRANK', 'ALEX', 'MIKE', 'DANIEL', 'STEVEN']
+    if any(name in c for name in common_names):
         return True
     return False
 
@@ -1033,6 +1046,11 @@ def _is_invalid_passphrase(code):
 def _is_valid_standalone_passphrase(raw_token):
     """驗證獨立發送（未帶「密語/暗號」關鍵字）的 8 字元代碼是否為合法的 Pionex 密語。"""
     if not raw_token or len(raw_token) != 8:
+        return False
+    # 派網隨機密語絕不會是 CamelCase 駝峰英文單字/人名 (如 9piScott, testName)
+    # 合法密語應為全大寫 (Pionex 標準格式) 或全小寫 (使用者純手工手打)
+    import re as _re
+    if _re.search(r'[a-z]', raw_token) and _re.search(r'[A-Z]', raw_token):
         return False
     code = raw_token.upper()
     if _is_invalid_passphrase(code):
@@ -1090,8 +1108,13 @@ def extract_pionex_passphrases(items):
     standalone_token_pattern = re.compile(r'(?<![A-Za-z0-9.,$%¥€฿+\-\/])([A-Za-z0-9]{8})(?![A-Za-z0-9.,%])')
     for it in formatted:
         t = it.get('text', '').strip()
+        # 避開左側發言者暱稱抬頭欄位 (rel_x <= 0.18，群友暱稱如 9piScott 絕非紅包密語)
+        rx = it.get('rel_x', it.get('x', 1.0))
+        if rx <= 0.18:
+            continue
         # 避開頂部視窗標題與底部輸入框
-        if 'y' in it and (it['y'] < 0.05 or it['y'] > 0.95):
+        ry = it.get('rel_y', it.get('y', 0.5))
+        if ry < 0.05 or ry > 0.95:
             continue
         # 避開已包含網址的訊息行
         if 'http://' in t or 'https://' in t or 'www.' in t:
@@ -1203,6 +1226,9 @@ def detect_text_links(frame, ocr_items=None):
         passphrases = extract_pionex_passphrases(obs_items)
         for code in passphrases:
             passphrase_url = f"https://link.pionex.com/?url=https%3A%2F%2Fwww.pionex.com%2Fzh-TW%2Fred-packet&page=RedPacket&redPacketToken={code}"
+            # 若此密語或 URL 已經在全域已處理清單中，直接跳過，絕不重複執行昂貴的 is_dashuxiong_sender 模板匹配
+            if code in _global_processed_tokens or passphrase_url in _global_processed_urls:
+                continue
             logger.info(f"   🔑 OCR 偵測到紅包密語: 「{code}」 -> {passphrase_url}")
             found_urls.append(passphrase_url)
 
@@ -3416,7 +3442,6 @@ def click_via_javascript(browser_name, button_type, target_url=""):
             script = (
                 'tell application "Safari"\n'
                 + _find_tab(token)
-                + _find_tab("red-packet")
                 + '  return "tab not found"\n'
                 'end tell'
             )
@@ -3666,8 +3691,8 @@ def are_tokens_similar(t1, t2):
 
 def start_monitor():
     previous_urls = set()
-    processed_urls = set()
-    processed_tokens = set()
+    processed_urls = _global_processed_urls
+    processed_tokens = _global_processed_tokens
     logger.info("\n" + "=" * 50)
     logger.info("🚀 LINE QR Code 自動偵測監控已啟動 (v3.0)")
     logger.info(f"� 日誌檔案: {log_file}")
