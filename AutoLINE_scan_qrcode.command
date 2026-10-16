@@ -2162,8 +2162,15 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                     return True
                 if re.match(r'^(?:昨天|前天|今天|剛剛|星期[一二三四五六日天]|週[一二三四五六日天]|\d{1,2}月\d{1,2}日)$', t_clean):
                     return True
-            # 2. 已讀、已收回訊息、加入/退出等系統提示、其他群組名殘影
-            if any(k in t_clean for k in ['已讀', '已收回', '加入聊天', '退出聊天', '已加入', '邀請', '以「', '記事本', '嗨大家', '規劃群', '交流群', '福利社一', '福利社—', 'LINE:', '尚未閱讀']):
+            # 2. 已讀、已收回訊息、加入/退出等系統提示、討論串按鈕、其他群組名殘影
+            if any(k in t_clean for k in [
+                '已讀', '已收回', '加入聊天', '退出聊天', '已加入', '邀請', '以「',
+                '記事本', '嗨大家', '規劃群', '交流群', '福利社一', '福利社—', 'LINE:',
+                '尚未閱讀', '查看討論串', '討論串', '討論串內的訊息'
+            ]):
+                return True
+            # 3. 討論串訊息數或系統回覆數 (如 '10+則訊息', '2則訊息', '5則回覆')
+            if re.search(r'\d+\+?則[訊息回覆覆]', t_clean):
                 return True
             # 3. 工具列與懸浮選單按鈕（包含 OCR 錯別字另仔、新檔、者存、een等）
             if _is_toolbar_noise(t_clean):
@@ -2405,6 +2412,10 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
 
                 # 排除任何純工具列關鍵字或殘影 (如「新檔\n另仔」、「傳\neen」、「另存新檔」)
                 if _is_toolbar_noise(bubble_text) or _is_toolbar_noise(clean_content):
+                    continue
+
+                # 排除討論串連結按鈕與系統提示 (如「P 查看討論串內的訊息」、「查看討論串」、「10+則訊息」)
+                if any(k in clean_content for k in ['查看討論串', '討論串', '則訊息', '則回覆', '尚未閱讀']):
                     continue
 
                 # 杜絕將合約截圖誤當作純文字氣泡發送
