@@ -2046,29 +2046,29 @@ def crop_line_image_card(frame, y_top_limit, tb_item, time_item=None):
     """
     從 LINE 對話視窗中精準裁切發言者傳送之圖片卡片。
     以 y_top_limit 為頂界、工具列 (另存新檔/傳送至Keep) 頂部為底界，
-    並透過垂直邊界明度/色彩階梯自動偵測左右邊界，剔除多餘背景。
+    並透過垂直邊界明度/色彩階梯自動偵測左右邊界，以及自底向上背景比對定位頂界，剔除多餘背景。
     回傳 (crop_image, bbox) 或 (None, None)，其中 bbox 為 (y_top, y_bottom, x_left, x_right)
     """
     if frame is None or tb_item is None:
         return None, None
     try:
         fh, fw = frame.shape[:2]
-        y_top = max(0, int(y_top_limit) + 3)
+        y_limit_top = max(0, int(y_top_limit))
         y_bottom = int(tb_item['y']) - 2
-        if y_bottom - y_top < 30:
+        if y_bottom - y_limit_top < 30:
             return None, None
 
         tb_x = tb_item['x']
-        mid_y1 = y_top + int(0.2 * (y_bottom - y_top))
-        mid_y2 = y_bottom - int(0.2 * (y_bottom - y_top))
+        mid_y1 = y_limit_top + int(0.2 * (y_bottom - y_limit_top))
+        mid_y2 = y_bottom - int(0.2 * (y_bottom - y_limit_top))
         if mid_y2 <= mid_y1:
-            mid_y1, mid_y2 = y_top, y_bottom
+            mid_y1, mid_y2 = y_limit_top, y_bottom
         band = frame[mid_y1:mid_y2, :]
 
-        # 1. 偵測左側邊界（在工具列左側 +/- 30px 範圍內尋找最大色彩階梯）
-        search_left_min = max(0, tb_x - 30)
-        search_left_max = min(fw - 20, tb_x + 30)
-        best_left_x = tb_x
+        # 1. 偵測左側邊界（涵蓋標準 LINE 氣泡左界 80~240px，避免因右側按鈕錨點導致搜尋範圍偏右）
+        search_left_min = max(50, min(tb_x - 50, 90))
+        search_left_max = min(fw - 20, max(tb_x + 30, 240))
+        best_left_x = min(tb_x, 140)
         max_left_diff = 0
         for x in range(search_left_min, search_left_max):
             diff = np.mean(np.abs(band[:, x].astype(float) - band[:, x + 1].astype(float)))
@@ -2076,9 +2076,9 @@ def crop_line_image_card(frame, y_top_limit, tb_item, time_item=None):
                 max_left_diff = diff
                 best_left_x = x
 
-        # 2. 偵測右側邊界（從左邊界往右搜尋至螢幕約 80% 或時間戳記左側）
+        # 2. 偵測右側邊界（從左邊界往右搜尋至螢幕約 85% 或時間戳記左側）
         search_right_min = best_left_x + 80
-        search_right_max = min(fw - 20, best_left_x + int(0.75 * fw))
+        search_right_max = min(fw - 20, best_left_x + int(0.85 * fw))
         if time_item and time_item.get('x', 0) > search_right_min:
             search_right_max = min(search_right_max, time_item['x'] + 5)
 
@@ -2089,6 +2089,34 @@ def crop_line_image_card(frame, y_top_limit, tb_item, time_item=None):
             if diff > max_right_diff:
                 max_right_diff = diff
                 best_right_x = x
+
+        # 3. 自底向上掃描卡片實體，精確定位圖片頂界（遇連續 4 排背景或達 y_limit_top 即停）
+        y_top = y_limit_top
+        try:
+            bg_sample = frame[y_limit_top, min(fw - 20, max(0, fw - 30))].astype(float)
+            c_left = min(fw - 20, max(0, best_left_x + 15))
+            c_right = max(c_left + 10, min(fw - 10, best_right_x - 15))
+            strip = frame[y_limit_top:y_bottom, c_left:c_right]
+            dist = np.linalg.norm(strip.astype(float) - bg_sample, axis=2)
+            diff_ratio = np.mean(dist > 15, axis=1)
+
+            start_idx = len(diff_ratio) - 10
+            consecutive_bg = 0
+            detected_top = y_limit_top
+            for idx in range(start_idx, -1, -1):
+                if diff_ratio[idx] < 0.05:
+                    consecutive_bg += 1
+                    if consecutive_bg >= 4:
+                        detected_top = y_limit_top + idx + 4
+                        break
+                else:
+                    consecutive_bg = 0
+            y_top = max(y_limit_top, detected_top - 8)
+        except Exception:
+            y_top = max(0, int(y_top_limit) + 3)
+
+        if y_bottom - y_top < 30:
+            y_top = y_limit_top
 
         crop = frame[y_top:y_bottom, best_left_x:best_right_x + 1]
         if crop.shape[0] < 30 or crop.shape[1] < 30:
@@ -2233,6 +2261,9 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
             raw_turn_items = []
             for j in range(sender_idx + 1, len(items)):
                 it = items[j]
+                # 排除視窗最底部被輸入框截斷的殘缺字元 (rel_y > 0.92)
+                if it["rel_y"] > 0.92:
+                    break
                 # 垂直超出合理發言長度 (最多 55% 高度) 視為結束
                 if it["y"] - sender_y > int(0.55 * fh):
                     break
@@ -2282,12 +2313,15 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                         break
                 if not matched:
                     unique_tb_anchors.append(it)
+            unique_tb_anchors.sort(key=lambda it: it['y'])
 
             image_bboxes = []
-            for tb_item in unique_tb_anchors:
-                # 找出此圖片卡片的頂部邊界（上一個文字項目的底部，或發言者姓名抬頭底部）
-                items_above_tb = [it for it in turn_items if (it['y'] + it['h']) < tb_item['y'] - 30]
-                y_top_limit = max([it['y'] + it['h'] for it in items_above_tb], default=sender_item['y'] + sender_item['h'])
+            for idx_tb, tb_item in enumerate(unique_tb_anchors):
+                # 找出此圖片卡片的頂界限制（若為首張圖為發言者抬頭底部，若為連續多張圖為前一張圖底端）
+                if idx_tb == 0:
+                    y_top_limit = sender_item['y'] + sender_item['h']
+                else:
+                    y_top_limit = image_bboxes[-1][1] + 45 if image_bboxes else sender_item['y'] + sender_item['h']
                 
                 crop, bbox = crop_line_image_card(frame, y_top_limit, tb_item)
                 if crop is not None and bbox is not None:
@@ -2312,8 +2346,9 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                 cy = it['y'] + it['h'] // 2
                 cx = it['x'] + it['w'] // 2
                 for (b_yt, b_yb, b_xl, b_xr) in image_bboxes:
-                    # 包含圖片卡片本體及緊貼於圖片下方的工具列按鈕區域 (向下擴展 60px)
-                    if (b_yt - 5 <= cy <= b_yb + 60) and (b_xl - 30 <= cx <= b_xr + 30):
+                    # 包含圖片卡片本體及緊貼於圖片下方的工具列按鈕區域 (向上擴展 15px, 向下擴展 60px)
+                    # 水平方向涵蓋整個聊天氣泡行寬 (left-50 至 fw-30)，杜絕單列排版側邊漏字
+                    if (b_yt - 15 <= cy <= b_yb + 60) and (min(b_xl - 50, 100) <= cx <= max(b_xr + 50, fw - 30)):
                         return True
                 return False
 
@@ -2422,6 +2457,25 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                 if any(k in clean_content for k in chart_keywords):
                     logger.debug(f"跳過合約截圖之 OCR 純文字雜訊: {bubble_text[:30]}...")
                     continue
+
+                # ── 非中文 OCR 雜訊過濾（防範任何未被遮罩的圖片碎字如 tack, 1d kis, Hddcwsh 等漏出）──
+                has_chinese = bool(re.search(r'[\u4e00-\u9fa5]', clean_content))
+                if not has_chinese:
+                    # 包含網址者視為正常連結訊息
+                    is_url = ('http://' in bubble_text or 'https://' in bubble_text)
+                    # 合法純英文/數字確認詞或常見幣種白名單
+                    valid_latin_words = {
+                        'ok', 'yes', 'no', 'gg', 'thx', 'thanks', 'thank you', 'nice', 'cool',
+                        'hi', 'hey', 'hello', 'bye', 'gogo', 'btc', 'eth', 'usdt', 'sol', 'bnb',
+                        'doge', 'xrp', 'pepe', 'pionex', '+1', '-1', '1', '2', '3', '0'
+                    }
+                    is_valid_latin = clean_content in valid_latin_words
+                    # 純數字或純百分比 (最多 4 位數，避免誤認圖表上的 5 位數點位/合約價格如 18601, 63157%)
+                    is_simple_number = bool(re.match(r'^[+-]?\d{1,4}%?$', clean_content))
+
+                    if not (is_url or is_valid_latin or is_simple_number):
+                        logger.debug(f"跳過純英數/非中文 OCR 雜訊: {bubble_text}")
+                        continue
 
                 # 訊息有效性檢查
                 if len(clean_content) < 2 and clean_content not in valid_single_char:
