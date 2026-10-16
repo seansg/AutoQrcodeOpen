@@ -2235,8 +2235,9 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                 # 若遇到系統提示橫幅 (尚未閱讀訊息、加入/退出等)，回合立即結束
                 if any(k in it["text"] for k in ['尚未閱讀', '加入聊天', '退出聊天', '已加入', '邀請', '記事本']):
                     break
-                # 若遇到群友引用 Felisa 的內縮抬頭 (rel_x > 0.18)，代表 Felisa 發言早已結束
-                if "felisa" in it["text"].lower() and it["rel_x"] > 0.18:
+                # 若遇到群友引用 Felisa 的內縮抬頭 (純姓名抬頭且 rel_x > 0.18)，代表這是下一位使用者引用 Felisa 的起點，回合結束
+                clean_felisa = re.sub(r'[^a-zA-Z0-9\u4e00-\u9fa5]', '', it["text"].lower())
+                if clean_felisa in ['felisa', 'felis', 'elisa'] and it["rel_x"] > 0.18 and len(clean_felisa) <= 8 and not it["text"].strip().startswith(("@", "＠")):
                     break
                 raw_turn_items.append(it)
 
@@ -2313,10 +2314,42 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
             if not remaining_text_items:
                 continue
 
+            # ── 2. 引用回覆過濾：在分群氣泡前，優先偵測並剔除發言開頭的「引用回覆」歷史內容 ──
+            # 在 LINE 中，引用回覆位於氣泡上方，下方有實心橫向分隔線，且引用文字明顯內縮 (rel_x >= 0.22)
+            min_turn_y = remaining_text_items[0]["y"]
+            max_turn_y = remaining_text_items[-1]["y"] + remaining_text_items[-1]["h"]
+            min_turn_x = min(it["x"] for it in remaining_text_items)
+            sep_y = find_reply_separator_line(frame, min_turn_y, max_turn_y, min_x=min_turn_x)
+
+            # 輔助判定：若未偵測到分隔線，檢測氣泡開頭是否存在內縮 (rel_x >= 0.22) 至正常 (rel_x <= 0.20) 之邊界
+            indent_split_idx = None
+            if sep_y is None and len(remaining_text_items) >= 2:
+                for i in range(len(remaining_text_items) - 1):
+                    if remaining_text_items[i]["rel_x"] >= 0.22 and remaining_text_items[i+1]["rel_x"] <= 0.20:
+                        indent_split_idx = i + 1
+                        break
+
+            filtered_text_items = []
+            if sep_y is not None:
+                logger.info(f"🔍 [Felisa 引用回覆] 偵測到回覆分隔線 (y={sep_y})，剔除分隔線上方之歷史引用")
+                for it in remaining_text_items:
+                    if it["y"] <= sep_y:
+                        logger.debug(f"跳過引用內容: {it['text']} (y={it['y']} <= sep_y={sep_y})")
+                    else:
+                        filtered_text_items.append(it)
+            elif indent_split_idx is not None:
+                logger.info(f"🔍 [Felisa 引用回覆] 依氣泡內縮排版剔除前 {indent_split_idx} 行歷史引用內容")
+                filtered_text_items = remaining_text_items[indent_split_idx:]
+            else:
+                filtered_text_items = remaining_text_items
+
+            if not filtered_text_items:
+                continue
+
             # 依垂直間距分群為獨立的對話氣泡（處理同一發言者連續發送多則訊息）
             bubbles = []
             current_bubble = []
-            for it in remaining_text_items:
+            for it in filtered_text_items:
                 if not current_bubble:
                     current_bubble.append(it)
                 else:
@@ -2340,19 +2373,16 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
             }
 
             for bubble_items in bubbles:
-                # 偵測對話氣泡內是否存在引用回覆分隔線（實心灰線）
+                # 再次檢查個別氣泡內是否仍有子分隔線（備援防護）
                 min_x = min(it["x"] for it in bubble_items)
                 max_y = max(it["y"] + it["h"] for it in bubble_items)
                 bubble_min_y = min(it["y"] for it in bubble_items)
-                sep_y = find_reply_separator_line(frame, bubble_min_y, max_y, min_x=min_x)
-                if sep_y is not None:
-                    logger.info(f"🔍 [Felisa 引用回覆] 偵測到回覆分隔線 (y={sep_y})，剔除分隔線上方之歷史引用")
+                sub_sep_y = find_reply_separator_line(frame, bubble_min_y, max_y, min_x=min_x)
 
                 turn_lines = []
                 for it in bubble_items:
-                    # 若存在引用回覆分隔線，嚴格剔除分隔線上方之歷史引用內容與被引用者抬頭
-                    if sep_y is not None and it["y"] <= sep_y:
-                        logger.debug(f"跳過引用內容: {it['text']} (y={it['y']} <= sep_y={sep_y})")
+                    # 若存在子分隔線，嚴格剔除上方內容
+                    if sub_sep_y is not None and it["y"] <= sub_sep_y:
                         continue
 
                     # 排除發言者姓名重複行 (如 'Felisa', '@felisa')
