@@ -11,7 +11,9 @@ if [ -z "$PYTHON_PATH" ]; then
     exit 1
 fi
 
-# 先停止舊服務
+# 先停止舊服務並確保目錄存在
+mkdir -p "$(dirname "$PLIST_PATH")"
+mkdir -p "$SCRIPT_DIR/logs"
 launchctl unload "$PLIST_PATH" 2>/dev/null
 
 cat > "$PLIST_PATH" <<EOF

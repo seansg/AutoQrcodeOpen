@@ -6,11 +6,11 @@
     <string>com.sean.qrcode-monitor</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/sean/.asdf/installs/python/3.11.0/bin/python3</string>
-        <string>/Users/sean/side_project/AutoQrcodeOpen/AutoLINE_scan_qrcode.command</string>
+        <string>/opt/homebrew/opt/python@3.11/bin/python3.11</string>
+        <string>/Users/virtual/AutoQrcodeOpen/AutoLINE_scan_qrcode.command</string>
     </array>
     <key>WorkingDirectory</key>
-    <string>/Users/sean/side_project/AutoQrcodeOpen</string>
+    <string>/Users/virtual/AutoQrcodeOpen</string>
     <key>KeepAlive</key>
     <true/>
     <key>RunAtLoad</key>
@@ -18,9 +18,9 @@
     <key>ProcessType</key>
     <string>Interactive</string>
     <key>StandardOutPath</key>
-    <string>/Users/sean/side_project/AutoQrcodeOpen/logs/launchd_stdout.log</string>
+    <string>/Users/virtual/AutoQrcodeOpen/logs/launchd_stdout.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/sean/side_project/AutoQrcodeOpen/logs/launchd_stderr.log</string>
+    <string>/Users/virtual/AutoQrcodeOpen/logs/launchd_stderr.log</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>DYLD_LIBRARY_PATH</key>
