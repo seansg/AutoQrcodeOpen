@@ -5,14 +5,53 @@
 #   ./start --scan-dia   同時掃 Dia 瀏覽器
 # 傳給 ./start 的參數會被加進 plist 的 ProgramArguments。
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUN_DIR="$SCRIPT_DIR"
+
+# 若在 VM 的 Desktop / VirtualBuddy 共享資料夾下執行，launchd 會因 macOS TCC 權限 (EX_CONFIG 78) 拒絕啟動
+# 因此自動將專案檔案同步至 VM 本地的 ~/AutoQrcodeOpen 並從該處啟動
+if [[ "$SCRIPT_DIR" == "$HOME/Desktop/"* ]] || [[ "$SCRIPT_DIR" == *"/VirtualBuddyShared/"* ]]; then
+    RUN_DIR="$HOME/AutoQrcodeOpen"
+    echo "🔄 偵測到位於共享/桌面目錄，正在同步檔案至本地執行目錄: $RUN_DIR ..."
+    mkdir -p "$RUN_DIR"
+    if ! rsync -a \
+        --exclude='.git' \
+        --exclude='logs' \
+        --exclude='debug_screenshots' \
+        --exclude='__pycache__' \
+        "$SCRIPT_DIR/" "$RUN_DIR/"; then
+        echo "❌ 同步檔案至 $RUN_DIR 失敗！"
+        exit 1
+    fi
+fi
+
 PLIST="$HOME/Library/LaunchAgents/com.sean.qrcode-monitor.plist"
-SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/com.sean.qrcode-monitor.plist"
+SOURCE="$RUN_DIR/com.sean.qrcode-monitor.plist"
 
-# 確保日誌目錄存在
-mkdir -p "$(dirname "$SOURCE")/logs"
+if [ -x "/Users/sean/.asdf/installs/python/3.11.0/bin/python3" ]; then
+    PYTHON_BIN="/Users/sean/.asdf/installs/python/3.11.0/bin/python3"
+elif [ -x "/opt/homebrew/opt/python@3.11/bin/python3.11" ]; then
+    PYTHON_BIN="/opt/homebrew/opt/python@3.11/bin/python3.11"
+else
+    PYTHON_BIN="$(which python3)"
+fi
 
-# 每次都用專案內的 plist 覆蓋，確保腳本改動與參數都生效
+if [ -z "$PYTHON_BIN" ] || [ ! -x "$PYTHON_BIN" ]; then
+    echo "❌ 啟動失敗：找不到可執行的 python3 ($PYTHON_BIN)"
+    exit 1
+fi
+
+# 確保日誌與 LaunchAgents 目錄存在
+mkdir -p "$RUN_DIR/logs"
+mkdir -p "$(dirname "$PLIST")"
+
+# 每次都用專案內的 plist 覆蓋，並動態套用當前環境路徑
 cp "$SOURCE" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 $PYTHON_BIN" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :ProgramArguments:1 $RUN_DIR/AutoLINE_scan_qrcode.command" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :WorkingDirectory $RUN_DIR" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :StandardOutPath $RUN_DIR/logs/launchd_stdout.log" "$PLIST"
+/usr/libexec/PlistBuddy -c "Set :StandardErrorPath $RUN_DIR/logs/launchd_stderr.log" "$PLIST"
 
 # 把命令列參數（如 --scan-dia）附加到 ProgramArguments
 for arg in "$@"; do
@@ -23,10 +62,13 @@ done
 pkill -f "AutoLINE_scan_qrcode.command" 2>/dev/null
 launchctl unload "$PLIST" 2>/dev/null
 
+# 清空舊的 stderr 以便精準捕捉本次啟動錯誤
+: > "$RUN_DIR/logs/launchd_stderr.log" 2>/dev/null
+
 # 重啟時重置大樹熊 6 小時限領冷卻狀態
-COOLDOWN_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/logs/dashuxiong_cooldown.json"
+COOLDOWN_FILE="$RUN_DIR/logs/dashuxiong_cooldown.json"
 if [ -f "$COOLDOWN_FILE" ]; then
-    /Users/sean/.asdf/installs/python/3.11.0/bin/python3 -c "
+    "$PYTHON_BIN" -c "
 import json
 try:
     with open('$COOLDOWN_FILE', 'r') as f:
@@ -46,10 +88,14 @@ if [ -f "$REPLAYD_PLIST" ]; then
     killall -9 replayd 2>/dev/null || true
     REPLAYD_DOMAIN="$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals"
     TARGETS=(
+        "$PYTHON_BIN"
         "/Users/sean/.asdf/installs/python/3.11.0/bin/python3.11"
         "/Users/sean/.asdf/installs/python/3.11.0/bin/python3"
         "/Users/sean/.asdf/shims/python3"
         "/Users/sean/.asdf/shims/python"
+        "/opt/homebrew/opt/python@3.11/bin/python3.11"
+        "/opt/homebrew/bin/python3.11"
+        "/opt/homebrew/opt/python@3.11/Frameworks/Python.framework/Versions/3.11/Resources/Python.app/Contents/MacOS/Python"
         "python.exe"
         "org.python.python"
     )
@@ -64,10 +110,37 @@ if [ -f "$REPLAYD_PLIST" ]; then
     killall -u "$USER" cfprefsd 2>/dev/null || true
 fi
 
-launchctl load "$PLIST"
+LOAD_OUT=$(launchctl load "$PLIST" 2>&1)
+LOAD_RET=$?
+if [ $LOAD_RET -ne 0 ] || [[ "$LOAD_OUT" == *"Load failed"* ]]; then
+    echo "❌ launchctl 載入服務失敗: $LOAD_OUT"
+    osascript -e 'display notification "launchctl 載入服務失敗" with title "❌ LINE QR Code 監控啟動失敗"' 2>/dev/null
+    exit 1
+fi
 
-echo "✅ 監控已啟動${*:+（參數：$*）}"
-launchctl list | grep qrcode
+# 等待 1.5 秒確認進程是否穩定存活（避免秒退或 EX_CONFIG 78）
+sleep 1.5
+
+INFO=$(launchctl list | awk '$3 == "com.sean.qrcode-monitor" {print $0}')
+PID=$(echo "$INFO" | awk '{print $1}')
+EXIT_CODE=$(echo "$INFO" | awk '{print $2}')
+
+if [ -z "$INFO" ] || ! [[ "$PID" =~ ^[0-9]+$ ]] || ! kill -0 "$PID" 2>/dev/null; then
+    echo "❌ 監控啟動失敗！(PID: ${PID:-無}, 退出碼: ${EXIT_CODE:-未知})"
+    echo "📍 執行目錄: $RUN_DIR"
+    if [ "$EXIT_CODE" = "78" ]; then
+        echo "💡 原因提示: 退出碼 78 (EX_CONFIG) 代表 launchd 無法存取工作目錄、日誌路徑或執行檔（常見於 macOS Desktop/共享資料夾權限限制）。"
+    fi
+    if [ -s "$RUN_DIR/logs/launchd_stderr.log" ]; then
+        echo ""
+        echo "📄 錯誤日誌 ($RUN_DIR/logs/launchd_stderr.log):"
+        tail -n 20 "$RUN_DIR/logs/launchd_stderr.log"
+    fi
+    osascript -e "display notification \"啟動失敗 (退出碼: ${EXIT_CODE:-未知})，請檢查終端機輸出\" with title \"❌ LINE QR Code 監控啟動失敗\"" 2>/dev/null
+    exit 1
+fi
+
+echo "✅ 監控已啟動 (PID: $PID)${*:+（參數：$*）}"
+echo "📍 執行目錄: $RUN_DIR"
+echo "$INFO"
 osascript -e 'display notification "LINE QR Code 監控服務已啟動" with title "LINE QR Code 監控"' 2>/dev/null
-
-
