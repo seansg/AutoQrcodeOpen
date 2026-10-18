@@ -1,4 +1,4 @@
-#!/Users/sean/.asdf/installs/python/3.11.0/bin/python3
+#!/opt/homebrew/opt/python@3.11/bin/python3.11
 # -*- coding: utf-8 -*-
 # Version: 3.0
 
@@ -17,7 +17,6 @@ import glob
 import tempfile
 import threading
 import gc
-import objc
 import re
 import difflib
 import hashlib
@@ -257,8 +256,8 @@ def extend_screencapture_approval():
             py_bin,
             os.path.realpath(py_bin),
             py_bin.replace(".11", "") if ".11" in py_bin else py_bin + ".11",
-            "/Users/sean/.asdf/shims/python3",
-            "/Users/sean/.asdf/shims/python",
+            "/opt/homebrew/opt/python@3.11/bin/python3.11",
+            "/opt/homebrew/bin/python3.11",
             "python.exe",
             "org.python.python"
         ]))
@@ -338,6 +337,7 @@ _ZXING_AVAILABLE = False
 _PYZBAR_AVAILABLE = False
 
 try:
+    import objc
     import Quartz
     import cv2
     import numpy as np
@@ -349,11 +349,16 @@ except ImportError as e:
             "-m",
             "pip",
             "install",
+            "--break-system-packages",
             "opencv-python",
             "pyobjc-framework-Quartz",
+            "pyobjc-framework-Cocoa",
+            "pyobjc-framework-Vision",
+            "pyzbar",
             "numpy",
         ]
     )
+    import objc
     import Quartz
     import cv2
     import numpy as np
@@ -366,7 +371,7 @@ try:
 except ImportError:
     try:
         logger.info("📦 正在安裝 zxing-cpp...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "zxing-cpp"])
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "--break-system-packages", "zxing-cpp"])
         import zxingcpp
         _ZXING_AVAILABLE = True
         logger.info("✅ zxing-cpp QR 解碼引擎安裝成功")
@@ -386,6 +391,7 @@ except Exception as e:
 try:
     import objc as _objc
     _objc.loadBundle('Vision', bundle_path='/System/Library/Frameworks/Vision.framework', module_globals=globals())
+    from Vision import VNRecognizeTextRequest, VNImageRequestHandler
     _VISION_AVAILABLE = True
     logger.info("✅ Vision OCR 已載入")
 except Exception as e:
@@ -648,6 +654,36 @@ def _crop_window(full_screen, bounds, scale):
 
 
 
+def _capture_window_by_id(wid):
+    """使用 Quartz API 直接依 window_id 截取單一視窗（即使視窗被其他應用程式遮擋也能完整截取，且不觸發 CLI 權限彈窗）"""
+    try:
+        image_ref = Quartz.CGWindowListCreateImage(
+            Quartz.CGRectNull,
+            Quartz.kCGWindowListOptionIncludingWindow,
+            wid,
+            Quartz.kCGWindowImageBoundsIgnoreFraming,
+        )
+        if image_ref is None:
+            return None
+        width = Quartz.CGImageGetWidth(image_ref)
+        height = Quartz.CGImageGetHeight(image_ref)
+        if width < 50 or height < 50:
+            return None
+        import numpy as np
+        bytes_per_row = Quartz.CGImageGetBytesPerRow(image_ref)
+        data_provider = Quartz.CGImageGetDataProvider(image_ref)
+        raw_data = Quartz.CGDataProviderCopyData(data_provider)
+        if raw_data is None:
+            return None
+        buf = np.frombuffer(raw_data, dtype=np.uint8)
+        buf = buf.reshape((height, bytes_per_row))
+        img = buf[:, :width * 4].reshape((height, width, 4))[:, :, :3].copy()
+        return img
+    except Exception as e:
+        logger.debug(f"Quartz 單視窗截圖失敗 (wid={wid}): {e}")
+    return None
+
+
 # 掃描 QR code / 文字連結 / 密語的來源視窗（owner 名稱關鍵字）。
 # 預設僅掃描 LINE 聊天室視窗，不掃描其他通訊軟體或應用程式。
 SCAN_WINDOW_OWNERS = ["LINE"]
@@ -712,16 +748,20 @@ def get_line_window_image():
             return None
 
         all_frames = []
-        # 高速截圖模式：使用純原生 Quartz API 一次截取全螢幕並快速裁切各視窗（~30ms，零權限彈窗）
-        full_img, scale = _take_fullscreen()
-        if full_img is None:
-            return None
+        full_img = None
+        scale = 2
 
         for window_info in line_windows:
             wid = window_info["window_id"]
             bounds = window_info["bounds"]
             name = window_info["name"]
-            cropped = _crop_window(full_img, bounds, scale)
+            # 優先使用單一視窗穿透截圖（即使 LINE 被其他視窗遮蓋也能擷取真實聊天畫面）
+            cropped = _capture_window_by_id(wid)
+            if cropped is None:
+                if full_img is None:
+                    full_img, scale = _take_fullscreen()
+                if full_img is not None:
+                    cropped = _crop_window(full_img, bounds, scale)
             if cropped is not None:
                 all_frames.append((cropped, wid, bounds, name))
 
@@ -1170,14 +1210,15 @@ def run_vision_ocr(frame):
                 continue
             txt = cands[0].string().strip()
             bb = obs.boundingBox()
+            rel_y_top = 1.0 - (bb.origin.y + bb.size.height)
             px_x = int(bb.origin.x * fw)
-            px_y = int((1.0 - (bb.origin.y + bb.size.height)) * fh)
+            px_y = int(rel_y_top * fh)
             px_w = int(bb.size.width * fw)
             px_h = int(bb.size.height * fh)
             items.append({
                 "text": txt,
                 "x": px_x, "y": px_y, "w": px_w, "h": px_h,
-                "rel_x": bb.origin.x, "rel_y": bb.origin.y,
+                "rel_x": bb.origin.x, "rel_y": rel_y_top,
                 "rel_w": bb.size.width, "rel_h": bb.size.height,
             })
         items.sort(key=lambda it: it["y"])
@@ -2810,7 +2851,12 @@ def send_pionex_heartbeat():
                     return 'ERROR: ' + e.toString();
                 }
             })()"
-            return (do JavaScript hbScript in pionexTab)
+            try
+                return (do JavaScript hbScript in pionexTab)
+            on error
+                set URL of pionexTab to (URL of pionexTab)
+                return "HEARTBEAT_SENT"
+            end try
         else
             return "NO_TAB"
         end if
@@ -2836,10 +2882,12 @@ def get_pionex_sign_qrcode_data():
     script = '''
     tell application "Safari"
         set pionexTab to missing value
+        set pionexWin to missing value
         repeat with w in windows
             repeat with t in tabs of w
                 if (URL of t) contains "pionex.com" then
                     set pionexTab to t
+                    set pionexWin to w
                     exit repeat
                 end if
             end repeat
@@ -2849,52 +2897,63 @@ def get_pionex_sign_qrcode_data():
         if pionexTab is missing value then
             if (count of windows) = 0 then
                 make new document with properties {URL:"https://www.pionex.com/zh-TW/sign"}
+                set pionexWin to front window
+                set pionexTab to current tab of front window
             else
                 tell front window
                     set pionexTab to make new tab with properties {URL:"https://www.pionex.com/zh-TW/sign"}
+                    set current tab to pionexTab
                 end tell
+                set pionexWin to front window
             end if
-            delay 3
+            delay 3.5
         else
             -- 強制重整以取得剛生成、時效最長的新 QR Code
             set URL of pionexTab to "https://www.pionex.com/zh-TW/sign"
-            delay 2.5
+            try
+                set current tab of pionexWin to pionexTab
+            end try
+            delay 3.0
         end if
         
-        -- 檢測頁面上的 QR Code 是否顯示過期遮罩或「立即刷新」按鈕
-        set refreshScript to "(() => {
-            let refreshBtn = Array.from(document.querySelectorAll('button, div, span, a, p')).find(e => {
-                let txt = (e.innerText || '').trim();
-                return txt === '立即刷新' || txt === '點擊刷新' || txt === '已過期' || txt.includes('點擊重新載入') || txt.includes('重新整理');
-            });
-            if (refreshBtn) {
-                refreshBtn.click();
-                return 'REFRESHED';
-            }
-            return 'ALREADY_FRESH';
-        })()"
-        set refRes to (do JavaScript refreshScript in pionexTab)
-        if refRes is "REFRESHED" then
-            delay 2.0
-        end if
-        
-        set grabScript to "(() => {
-            let canvases = Array.from(document.querySelectorAll('canvas'));
-            // 尋找登入卡片中當前畫面上可見（top >= 0 且尺寸正常）的 QR Code canvas
-            let visibleCanvas = canvases.find(c => {
-                let rect = c.getBoundingClientRect();
-                return rect.width > 50 && rect.height > 50 && rect.top >= 0 && rect.left >= 0 && rect.top < window.innerHeight;
-            });
-            if (!visibleCanvas && canvases.length > 0) {
-                visibleCanvas = canvases[canvases.length - 1];
-            }
-            if (visibleCanvas) {
-                return visibleCanvas.toDataURL('image/png');
-            }
-            return 'NO_CANVAS';
-        })()"
-        
-        return (do JavaScript grabScript in pionexTab)
+        try
+            -- 檢測頁面上的 QR Code 是否顯示過期遮罩或「立即刷新」按鈕
+            set refreshScript to "(() => {
+                let refreshBtn = Array.from(document.querySelectorAll('button, div, span, a, p')).find(e => {
+                    let txt = (e.innerText || '').trim();
+                    return txt === '立即刷新' || txt === '點擊刷新' || txt === '已過期' || txt.includes('點擊重新載入') || txt.includes('重新整理');
+                });
+                if (refreshBtn) {
+                    refreshBtn.click();
+                    return 'REFRESHED';
+                }
+                return 'ALREADY_FRESH';
+            })()"
+            set refRes to (do JavaScript refreshScript in pionexTab)
+            if refRes is "REFRESHED" then
+                delay 2.0
+            end if
+            
+            set grabScript to "(() => {
+                let canvases = Array.from(document.querySelectorAll('canvas'));
+                // 尋找登入卡片中當前畫面上可見（top >= 0 且尺寸正常）的 QR Code canvas
+                let visibleCanvas = canvases.find(c => {
+                    let rect = c.getBoundingClientRect();
+                    return rect.width > 50 && rect.height > 50 && rect.top >= 0 && rect.left >= 0 && rect.top < window.innerHeight;
+                });
+                if (!visibleCanvas && canvases.length > 0) {
+                    visibleCanvas = canvases[canvases.length - 1];
+                }
+                if (visibleCanvas) {
+                    return visibleCanvas.toDataURL('image/png');
+                }
+                return 'NO_CANVAS';
+            })()"
+            
+            return (do JavaScript grabScript in pionexTab)
+        on error
+            return "JS_DISABLED"
+        end try
     end tell
     '''
     try:
@@ -2908,7 +2967,7 @@ def get_pionex_sign_qrcode_data():
             logger.info(f"✅ 已原封不動截取網頁登入 QR Code Canvas 圖片 ({len(img_bytes)} bytes)")
 
             scheme_url = None
-            if zxingcpp:
+            if _ZXING_AVAILABLE:
                 try:
                     nparr = np.frombuffer(img_bytes, np.uint8)
                     img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
@@ -2922,6 +2981,29 @@ def get_pionex_sign_qrcode_data():
                     pass
 
             return scheme_url or "https://www.pionex.com/zh-TW/sign", img_bytes
+
+        # 備援：若 Safari 尚未開啟「允許來自 Apple Events 的 JavaScript」，改以 Quartz 螢幕截圖擷取登入 QR Code
+        subprocess.run(['osascript', '-e', 'tell application "Safari" to activate'], capture_output=True, timeout=3)
+        time.sleep(1.0)
+        full_img, _ = _take_fullscreen()
+        if full_img is not None and _ZXING_AVAILABLE:
+            results = zxingcpp.read_barcodes(full_img)
+            for r in results:
+                txt = (r.text or "").strip()
+                if "pionex://" in txt.lower() or "login" in txt.lower():
+                    pos = r.position
+                    xs = [pos.top_left.x, pos.top_right.x, pos.bottom_left.x, pos.bottom_right.x]
+                    ys = [pos.top_left.y, pos.top_right.y, pos.bottom_left.y, pos.bottom_right.y]
+                    pad = 36
+                    fh, fw = full_img.shape[:2]
+                    x1, x2 = max(0, min(xs) - pad), min(fw, max(xs) + pad)
+                    y1, y2 = max(0, min(ys) - pad), min(fh, max(ys) + pad)
+                    qr_crop = full_img[y1:y2, x1:x2]
+                    ok, pbuf = cv2.imencode(".png", qr_crop)
+                    if ok:
+                        img_bytes = pbuf.tobytes()
+                        logger.info(f"✅ 已透過螢幕截圖擷取網頁登入 QR Code ({len(img_bytes)} bytes)")
+                        return txt, img_bytes
     except Exception as e:
         logger.debug(f"截取網頁 QR Code 圖片失敗: {e}")
     return "https://www.pionex.com/zh-TW/sign", None
@@ -2961,21 +3043,73 @@ def check_pionex_login_status(notify_on_success=True, bring_to_front_if_expired=
             set checkScript to "(() => { let tokenStr = localStorage.getItem('key_account_token'); let hasValidToken = false; if (tokenStr) { try { let parsed = JSON.parse(tokenStr); if (parsed) { let accessObj = parsed.access; let refreshObj = parsed.refresh; let token = (accessObj && typeof accessObj === 'object') ? accessObj.token : (typeof accessObj === 'string' ? accessObj : null); let expireAt = (accessObj && accessObj.expireAt) ? accessObj.expireAt : ((refreshObj && refreshObj.expireAt) ? refreshObj.expireAt : null); let nowSec = Math.floor(Date.now() / 1000); let notExpired = (!expireAt || expireAt > nowSec); if (token && token.length > 20 && notExpired) { hasValidToken = true; } else if (refreshObj && refreshObj.token && (!refreshObj.expireAt || refreshObj.expireAt > nowSec)) { hasValidToken = true; } } } catch(e) {} } return JSON.stringify({ isUserLoggedIn: hasValidToken, url: location.href }); })()"
             
             if pionexTab is not missing value then
-                return (do JavaScript checkScript in pionexTab)
+                try
+                    return (do JavaScript checkScript in pionexTab)
+                on error
+                    set curUrl to (URL of pionexTab)
+                    set pageText to ""
+                    try
+                        set pageText to (text of pionexTab)
+                    end try
+                    if (pageText contains "登入成功" or pageText contains "充幣" or pageText contains "錢包") and not (curUrl contains "/sign") then
+                        return "{\\"isUserLoggedIn\\": true, \\"url\\": \\"" & curUrl & "\\"}"
+                    end if
+                    -- 若當前停留在 /sign 或無法確定，實際導向紅包頁測試是否會被重導回 /sign
+                    set URL of pionexTab to "https://www.pionex.com/zh-TW/balance/red-packet"
+                    delay 3.5
+                    set curUrl to (URL of pionexTab)
+                    set pageText to ""
+                    try
+                        set pageText to (text of pionexTab)
+                    end try
+                    if (curUrl contains "/sign") and not (pageText contains "登入成功" or pageText contains "充幣" or pageText contains "錢包") then
+                        return "{\\"isUserLoggedIn\\": false, \\"url\\": \\"" & curUrl & "\\"}"
+                    else
+                        return "{\\"isUserLoggedIn\\": true, \\"url\\": \\"" & curUrl & "\\"}"
+                    end if
+                end try
             else
                 if (count of windows) = 0 then
                     make new document with properties {URL:"https://www.pionex.com/zh-TW/balance/red-packet"}
-                    delay 3
-                    set res to (do JavaScript checkScript in current tab of front window)
-                    close front window
-                    return res
+                    delay 3.5
+                    try
+                        set res to (do JavaScript checkScript in current tab of front window)
+                        close front window
+                        return res
+                    on error
+                        set curUrl to (URL of current tab of front window)
+                        set pageText to ""
+                        try
+                            set pageText to (text of current tab of front window)
+                        end try
+                        if (curUrl contains "/sign") and not (pageText contains "登入成功" or pageText contains "充幣" or pageText contains "錢包") then
+                            return "{\\"isUserLoggedIn\\": false, \\"url\\": \\"" & curUrl & "\\"}"
+                        else
+                            close front window
+                            return "{\\"isUserLoggedIn\\": true, \\"url\\": \\"" & curUrl & "\\"}"
+                        end if
+                    end try
                 else
                     tell front window
                         set newTab to make new tab with properties {URL:"https://www.pionex.com/zh-TW/balance/red-packet"}
-                        delay 3
-                        set res to (do JavaScript checkScript in newTab)
-                        close newTab
-                        return res
+                        delay 3.5
+                        try
+                            set res to (do JavaScript checkScript in newTab)
+                            close newTab
+                            return res
+                        on error
+                            set curUrl to (URL of newTab)
+                            set pageText to ""
+                            try
+                                set pageText to (text of newTab)
+                            end try
+                            if (curUrl contains "/sign") and not (pageText contains "登入成功" or pageText contains "充幣" or pageText contains "錢包") then
+                                return "{\\"isUserLoggedIn\\": false, \\"url\\": \\"" & curUrl & "\\"}"
+                            else
+                                close newTab
+                                return "{\\"isUserLoggedIn\\": true, \\"url\\": \\"" & curUrl & "\\"}"
+                            end if
+                        end try
                     end tell
                 end if
             end if
@@ -3242,8 +3376,12 @@ def get_browser_window_screenshot(target_url=None):
     if not candidates:
         return None, None, None
 
+    full_img, scale = _take_fullscreen()
+    if full_img is None:
+        return None, None, None
+
     for _, bounds, owner, title, wid in candidates:
-        img = _capture_window_by_id(wid)
+        img = _crop_window(full_img, bounds, scale)
         if img is not None:
             logger.info(f"   🪟 瀏覽器視窗: {owner} 「{title[:30]}」 ({int(bounds.get('Width',0))}x{int(bounds.get('Height',0))})")
             return img, bounds, owner
