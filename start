@@ -1,8 +1,9 @@
 #!/bin/bash
 # 啟動 LINE QR Code 監控（使用 launchd）
 # 用法：
-#   ./start              只掃 LINE
-#   ./start --scan-dia   同時掃 Dia 瀏覽器
+#   ./start                    監控 LINE 聊天室與 Safari (支援 YouTube 直播紅包 QR Code)
+#   ./start --no-scan-safari   只掃 LINE 聊天室 (關閉 Safari 監控)
+#   ./start --scan-dia         同時掃 Dia 瀏覽器
 # 傳給 ./start 的參數會被加進 plist 的 ProgramArguments。
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -82,6 +83,9 @@ except Exception:
     pass
 " 2>/dev/null
 fi
+# 停用 macOS 對 LINE 的 App Nap（防止 LINE 在背景或非焦點時被系統降頻、暫停重繪訊息）
+defaults write jp.naver.line.mac NSAppSleepDisabled -bool YES 2>/dev/null || true
+
 # 永久略過 macOS Sequoia 的私密視窗選擇器確認彈窗（將提示到期日展延至 2099 年）
 REPLAYD_PLIST="$HOME/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"
 if [ -f "$REPLAYD_PLIST" ]; then

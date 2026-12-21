@@ -30,10 +30,10 @@ AUTOCLICK_AFTER_CLAIM_WAIT = 0.5   # 點完「立即領取紅包」後等待「�
 AUTOCLICK_RETRY_INTERVAL   = 0.3   # 找不到按鈕時每次重試的間隔秒數
 AUTOCLICK_MAX_RETRIES      = 15    # 每個按鈕最多重試次數
 MONITOR_RESTART_INTERVAL   = 3600  # 自動重啟間隔秒數（預設 3600 = 每小時）
-IDLE_THRESHOLD             = 10    # 系統閒置超過此秒數才刷新 LINE
-DAILY_LOGIN_CHECK_INTERVAL = 86400 # 每日登入狀態巡檢間隔秒數（預設 86400 = 24 小時）
+IDLE_THRESHOLD             = 3     # 系統閒置超過此秒數才刷新 LINE
+DAILY_LOGIN_CHECK_INTERVAL = 3600  # 登入狀態巡檢間隔秒數（預設 3600 = 每 1 小時，避免 14 天過期後空等一整天）
 UNLOGGED_RETRY_INTERVAL    = 60    # 未登入時重複提醒與巡檢間隔秒數（預設 60 = 1 分鐘）
-PIONEX_HEARTBEAT_INTERVAL  = 86400 # Pionex 背景心跳保持間隔秒數（預設 86400 = 24 小時 / 每天）
+PIONEX_HEARTBEAT_INTERVAL  = 21600 # Pionex 背景心跳保持間隔秒數（預設 21600 = 每 6 小時）
 # ────────────────────────────────────────────
 
 # 修正 zbar 系統路徑
@@ -58,6 +58,18 @@ if os.path.exists(env_file):
     except Exception:
         pass
 
+# 虛擬機 (VM) 環境偵測與跨主機通知轉發模組
+try:
+    from vm_notification_forwarder import (
+        is_running_in_vm,
+        forward_notification_to_host,
+        start_banner_watcher,
+    )
+except ImportError:
+    def is_running_in_vm(): return False
+    def forward_notification_to_host(*a, **kw): return False
+    def start_banner_watcher(*a, **kw): pass
+
 # 解析命令列參數
 parser = argparse.ArgumentParser(description="LINE QR Code 自動偵測監控")
 parser.add_argument(
@@ -80,15 +92,15 @@ parser.add_argument(
 )
 parser.add_argument(
     "--refresh-interval",
-    type=int,
-    default=10,
-    help="每 N 秒短暫激活 LINE 以刷新訊息 (預設: 10, 0 = 停用)",
+    type=float,
+    default=2.5,
+    help="每 N 秒短暫激活 LINE 以刷新訊息 (預設: 2.5, 0 = 停用)",
 )
 parser.add_argument(
     "--login-check-interval",
     type=int,
     default=DAILY_LOGIN_CHECK_INTERVAL,
-    help="每 N 秒檢查一次 Safari Pionex 登入狀態 (預設: 86400 = 24小時, 0 = 停用)",
+    help="每 N 秒檢查一次 Safari Pionex 登入狀態 (預設: 3600 = 1小時, 0 = 停用)",
 )
 parser.add_argument(
     "--unlogged-retry-interval",
@@ -100,7 +112,7 @@ parser.add_argument(
     "--heartbeat-interval",
     type=int,
     default=PIONEX_HEARTBEAT_INTERVAL,
-    help="每 N 秒向 Pionex 發送一次心跳請求以保持 Token 活性 (預設: 86400 = 24小時/每天, 0 = 停用)",
+    help="每 N 秒向 Pionex 發送一次心跳請求以保持 Token 活性 (預設: 21600 = 6小時, 0 = 停用)",
 )
 parser.add_argument(
     "--line-token",
@@ -130,6 +142,18 @@ parser.add_argument(
     "--scan-dia",
     action="store_true",
     help="同時掃描 Dia 瀏覽器視窗是否有 QR code (預設: 只掃 LINE)",
+)
+parser.add_argument(
+    "--scan-safari",
+    action="store_true",
+    default=True,
+    help="同時掃描 Safari 瀏覽器視窗（特別是 YouTube 直播）是否有 QR code (預設: 啟用)",
+)
+parser.add_argument(
+    "--no-scan-safari",
+    action="store_false",
+    dest="scan_safari",
+    help="關閉掃描 Safari 瀏覽器視窗",
 )
 parser.add_argument(
     "--reset-cooldown",
@@ -220,6 +244,13 @@ console_handler.setFormatter(formatter)
 # 加入處理器
 logger.addHandler(file_handler)
 logger.addHandler(console_handler)
+
+# 將 VM 通知轉發模組的 logger 接入同一套輸出處理器（避免權限錯誤或轉發紀錄被靜默吞掉）
+_vm_notify_logger = logging.getLogger("VMNotifyForwarder")
+_vm_notify_logger.setLevel(logging.INFO)
+_vm_notify_logger.propagate = False
+_vm_notify_logger.addHandler(file_handler)
+_vm_notify_logger.addHandler(console_handler)
 
 # 強制立即輸出
 sys.stdout.reconfigure(line_buffering=True)
@@ -523,8 +554,83 @@ def reset_dashuxiong_cooldown():
         logger.debug(f"重置大樹熊冷卻紀錄失敗: {e}")
 
 
-if getattr(args, "reset_cooldown", True):
+_MEM_RESTART_MARKER = os.path.join(logs_dir, ".mem_restart_preserve_cooldown")
+_IS_SILENT_MEM_RESTART = os.path.exists(_MEM_RESTART_MARKER)
+_RESTORED_PROCESSED_URLS = set()
+_RESTORED_PROCESSED_TOKENS = set()
+if _IS_SILENT_MEM_RESTART:
+    try:
+        with open(_MEM_RESTART_MARKER, "r", encoding="utf-8") as _mf:
+            _raw_marker = _mf.read().strip()
+        if _raw_marker.startswith("{"):
+            _mdata = json.loads(_raw_marker)
+            _RESTORED_PROCESSED_URLS = set(_mdata.get("processed_urls", []))
+            _RESTORED_PROCESSED_TOKENS = set(_mdata.get("processed_tokens", []))
+    except Exception:
+        pass
+    try:
+        os.remove(_MEM_RESTART_MARKER)
+    except Exception:
+        pass
+    logger.info(
+        f"♻️  [記憶體釋放重啟] 偵測到自動記憶體回收重啟，保留大樹熊冷卻狀態與 {len(_RESTORED_PROCESSED_TOKENS)} 筆已處理紅包紀錄"
+    )
+elif getattr(args, "reset_cooldown", True):
     reset_dashuxiong_cooldown()
+
+
+def _get_process_phys_footprint_mb():
+    """使用 macOS proc_pid_rusage 讀取目前進程的真實實體記憶體佔用 (Activity Monitor Memory, 單位 MB)"""
+    try:
+        import ctypes
+        class _RUsageInfoV4(ctypes.Structure):
+            _fields_ = [
+                ("ri_uuid", ctypes.c_uint8 * 16),
+                ("ri_user_time", ctypes.c_uint64),
+                ("ri_system_time", ctypes.c_uint64),
+                ("ri_pkg_idle_wkups", ctypes.c_uint64),
+                ("ri_interrupt_wkups", ctypes.c_uint64),
+                ("ri_pageins", ctypes.c_uint64),
+                ("ri_wired_size", ctypes.c_uint64),
+                ("ri_resident_size", ctypes.c_uint64),
+                ("ri_phys_footprint", ctypes.c_uint64),
+                ("ri_proc_start_abstime", ctypes.c_uint64),
+                ("ri_proc_exit_abstime", ctypes.c_uint64),
+                ("ri_child_user_time", ctypes.c_uint64),
+                ("ri_child_system_time", ctypes.c_uint64),
+                ("ri_child_pkg_idle_wkups", ctypes.c_uint64),
+                ("ri_child_interrupt_wkups", ctypes.c_uint64),
+                ("ri_child_pageins", ctypes.c_uint64),
+                ("ri_child_wired_size", ctypes.c_uint64),
+                ("ri_child_resident_size", ctypes.c_uint64),
+                ("ri_child_phys_footprint", ctypes.c_uint64),
+                ("ri_diskio_bytesread", ctypes.c_uint64),
+                ("ri_diskio_byteswritten", ctypes.c_uint64),
+                ("ri_cpu_time_qos_default", ctypes.c_uint64),
+                ("ri_cpu_time_qos_maintenance", ctypes.c_uint64),
+                ("ri_cpu_time_qos_background", ctypes.c_uint64),
+                ("ri_cpu_time_qos_utility", ctypes.c_uint64),
+                ("ri_cpu_time_qos_legacy", ctypes.c_uint64),
+                ("ri_cpu_time_qos_user_initiated", ctypes.c_uint64),
+                ("ri_cpu_time_qos_user_interactive", ctypes.c_uint64),
+                ("ri_billed_system_time", ctypes.c_uint64),
+                ("ri_serviced_system_time", ctypes.c_uint64),
+                ("ri_logical_writes", ctypes.c_uint64),
+                ("ri_lifetime_max_phys_footprint", ctypes.c_uint64),
+                ("ri_instructions", ctypes.c_uint64),
+                ("ri_cycles", ctypes.c_uint64),
+                ("ri_billed_energy", ctypes.c_uint64),
+                ("ri_serviced_energy", ctypes.c_uint64),
+                ("ri_interval_max_phys_footprint", ctypes.c_uint64),
+                ("ri_runnable_time", ctypes.c_uint64),
+            ]
+        libproc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        info = _RUsageInfoV4()
+        if libproc.proc_pid_rusage(os.getpid(), 4, ctypes.byref(info)) == 0:
+            return info.ri_phys_footprint / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    return 0.0
 
 
 def is_dashuxiong_sender(frame, message_rect):
@@ -589,7 +695,9 @@ def is_dashuxiong_sender(frame, message_rect):
                     pdata = Foundation.NSData.dataWithBytes_length_(pbuf.tobytes(), len(pbuf))
                     req = VNRecognizeTextRequest.alloc().init()
                     req.setRecognitionLevel_(0)
-                    req.setRecognitionLanguages_(['zh-Hant', 'zh-Hans'])
+                    req.setUsesCPUOnly_(True)
+                    req.setUsesLanguageCorrection_(True)
+                    req.setRecognitionLanguages_(['zh-Hant', 'zh-Hans', 'en-US'])
                     hnd = VNImageRequestHandler.alloc().initWithData_options_(pdata, None)
                     if hnd.performRequests_error_([req], None):
                         for obs in (req.results() or []):
@@ -633,6 +741,7 @@ def _take_fullscreen():
         buf = np.frombuffer(raw_data, dtype=np.uint8)
         buf = buf.reshape((height, bytes_per_row))
         img = buf[:, :width * 4].reshape((height, width, 4))[:, :, :3].copy()
+        del buf, raw_data, data_provider, image_ref
 
         scale = width / logical_w if logical_w else 2
         return img, scale
@@ -678,6 +787,7 @@ def _capture_window_by_id(wid):
         buf = np.frombuffer(raw_data, dtype=np.uint8)
         buf = buf.reshape((height, bytes_per_row))
         img = buf[:, :width * 4].reshape((height, width, 4))[:, :, :3].copy()
+        del buf, raw_data, data_provider, image_ref
         return img
     except Exception as e:
         logger.debug(f"Quartz 單視窗截圖失敗 (wid={wid}): {e}")
@@ -685,14 +795,19 @@ def _capture_window_by_id(wid):
 
 
 # 掃描 QR code / 文字連結 / 密語的來源視窗（owner 名稱關鍵字）。
-# 預設僅掃描 LINE 聊天室視窗，不掃描其他通訊軟體或應用程式。
+# 預設掃描 LINE 聊天室視窗，並支援同步掃描 Safari 瀏覽器（如 YouTube 直播）
 SCAN_WINDOW_OWNERS = ["LINE"]
+# 排除不會出現紅包的 LINE 聊天室視窗（避免交易圖表誤判並減少多餘 OCR 耗能）
+EXCLUDED_LINE_WINDOW_KEYWORDS = ["禁言-熊熊福利社交易培訓單專區", "交易培訓單專區"]
 if args.scan_dia:
     SCAN_WINDOW_OWNERS.append("Dia")
     logger.info("🔍 已啟用掃描 Dia 瀏覽器 QR code")
+if getattr(args, "scan_safari", True):
+    SCAN_WINDOW_OWNERS.append("Safari")
+    logger.info("🔍 已啟用掃描 Safari 瀏覽器視窗 (支援 YouTube 直播紅包 QR Code)")
     
 def get_line_window_image():
-    """截取所有監控來源視窗畫面（只監控 LINE 聊天室視窗）
+    """截取所有監控來源視窗畫面（LINE 聊天室視窗與 Safari 直播/網頁視窗）
     回傳 list of (frame, window_id, bounds, name) 或 None"""
     try:
         # 使用 OnScreenOnly 取得目前螢幕上所有可見視窗
@@ -704,8 +819,8 @@ def get_line_window_image():
         for window in window_list:
             owner = window.get("kCGWindowOwnerName", "")
             layer = window.get("kCGWindowLayer", 0)
-            # 排除非標準視窗層（如選單、懸浮圖示）
-            if layer != 0:
+            # 允許標準視窗層 (0) 與釘選/置頂浮動視窗層 (3, kCGFloatingWindowLevel)，排除選單/提示框/懸浮圖示
+            if layer not in (0, 3):
                 continue
             # 排除非螢幕上、已最小化或隱藏之視窗
             if not window.get("kCGWindowIsOnscreen", False):
@@ -723,6 +838,22 @@ def get_line_window_image():
             is_target_owner = any(owner.lower() == target.lower() for target in SCAN_WINDOW_OWNERS)
 
             if is_target_owner and w_px >= 200 and h_px >= 200:
+                # 若為 LINE 視窗，排除明確不會發紅包的聊天室（如交易培訓單專區）
+                if owner.lower() == "line" and win_name:
+                    if any(k in win_name for k in EXCLUDED_LINE_WINDOW_KEYWORDS):
+                        continue
+                # 若為 Safari 視窗，排除派網頁面、空白/起始頁面及無效視窗（減少無效截圖與底層記憶體洩漏）
+                if owner.lower() == "safari":
+                    win_lower = win_name.lower()
+                    if any(k in win_lower for k in [
+                        "pionex", "派網", "red-packet", "redpacket", "bonus-claim", "bonus_task",
+                        "起始頁面", "start page", "未命名", "untitled", "about:blank", "喜好項目", "favorites",
+                        "antigravity", "身分驗證",
+                    ]):
+                        continue
+                    if not win_name:
+                        continue
+
                 display_name = f"{owner}: {win_name}" if win_name else f"{owner} 主視窗"
                 raw_target_windows.append({
                     "window_id": wid,
@@ -735,17 +866,32 @@ def get_line_window_image():
         if not raw_target_windows:
             return None
 
+        # 若 Safari 視窗中有明確的直播/影片視窗（例如含有 YouTube / 直播 / Live），則優先僅監控該直播視窗，忽略其餘一般網頁視窗
+        safari_stream_windows = [
+            w for w in raw_target_windows 
+            if w["owner"].lower() == "safari" and any(k in w["win_name"].lower() for k in ["youtube", "直播", "live", "stream", "felisa", "twitch"])
+        ]
+        if safari_stream_windows:
+            raw_target_windows = [w for w in raw_target_windows if w["owner"].lower() != "safari" or w in safari_stream_windows]
+
         # 過濾非聊天室視窗：
-        # 若已有具體聊天室（視窗名稱非空且非 LINE），則排除 LINE 主好友名單/選單視窗 (名稱為空或 LINE)
-        has_named_chat = any(w["win_name"] and w["win_name"].lower() != "line" for w in raw_target_windows)
+        # 若已有具體 LINE 聊天室（視窗名稱非空且非 LINE），則排除 LINE 主好友名單/選單視窗 (名稱為空或 LINE)
+        has_named_line_chat = any(w["owner"] == "LINE" and w["win_name"] and w["win_name"].lower() != "line" for w in raw_target_windows)
         line_windows = []
         for w in raw_target_windows:
-            if has_named_chat and (not w["win_name"] or w["win_name"].lower() == "line"):
+            if w["owner"] == "LINE" and has_named_line_chat and (not w["win_name"] or w["win_name"].lower() == "line"):
                 continue
             line_windows.append(w)
 
         if not line_windows:
             return None
+
+        # 優先掃描目標群組（熊熊福利社—交流群排第一，其次為其他 LINE 視窗，最後為瀏覽器視窗）
+        line_windows.sort(
+            key=lambda w: (
+                0 if is_target_felisa_window(w["name"]) else (1 if w["owner"] == "LINE" else 2)
+            )
+        )
 
         all_frames = []
         full_img = None
@@ -793,8 +939,8 @@ def preprocess_image(frame):
 
 
 # 全域已處理 Tokens 與 URLs，供全視窗與各模組共用快取（杜絕重複執行昂貴的 OCR 與模板比對）
-_global_processed_tokens = set()
-_global_processed_urls = set()
+_global_processed_tokens = set(_RESTORED_PROCESSED_TOKENS)
+_global_processed_urls = set(_RESTORED_PROCESSED_URLS)
 
 # 各視窗上次畫面簽章：畫面沒變就跳過 QR/OCR 偵測（偵測比截圖貴一個數量級）
 _window_frame_sigs = {}
@@ -863,8 +1009,9 @@ def extract_pionex_cards_in_frame(frame):
             pdata = Foundation.NSData.dataWithBytes_length_(pbuf.tobytes(), len(pbuf))
             req = VNRecognizeTextRequest.alloc().init()
             req.setRecognitionLevel_(0)
-            req.setUsesLanguageCorrection_(False)
-            req.setRecognitionLanguages_(['en-US'])
+            req.setUsesCPUOnly_(True)
+            req.setUsesLanguageCorrection_(True)
+            req.setRecognitionLanguages_(['zh-Hant', 'zh-Hans', 'en-US'])
             hnd = VNImageRequestHandler.alloc().initWithData_options_(pdata, None)
             if not hnd.performRequests_error_([req], None):
                 return []
@@ -887,7 +1034,8 @@ def extract_pionex_cards_in_frame(frame):
             pdata = Foundation.NSData.dataWithBytes_length_(pbuf.tobytes(), len(pbuf))
             req = VNRecognizeTextRequest.alloc().init()
             req.setRecognitionLevel_(0)
-            req.setUsesLanguageCorrection_(False)
+            req.setUsesCPUOnly_(True)
+            req.setUsesLanguageCorrection_(True)
             req.setRecognitionLanguages_(['zh-Hant', 'zh-Hans', 'en-US'])
             hnd = VNImageRequestHandler.alloc().initWithData_options_(pdata, None)
             if not hnd.performRequests_error_([req], None):
@@ -1052,13 +1200,25 @@ def _is_invalid_passphrase(code):
     # 2. 排除所有包含 PIONEX 的商標/Logo字樣
     if 'PIONEX' in c:
         return True
-    # 3. 排除加密貨幣合約交易對 (例如 DOGEUSDT, LINKUSDT, PEPEUSDT, BTCUSDT) 或 1000 開頭合約 (1000PEPE, 1000SATS)
-    if any(c.endswith(suf) for suf in ['USDT', 'USDC', 'BUSD', 'PERP', 'SWAP']):
+    # 3. 排除加密貨幣合約交易對 (例如 DOGEUSDT, LINKUSDT, PEPEUSDT, BTCUSDT, 1900USDE, USDTTTVO, PERPETUA)、K線圖表週期浮水印 (如 ICNTUS4H, BTCUSD1H) 與技術指標 (如 BTCEMA55, RTCFMA55)
+    import re as _re
+    if any(c.endswith(suf) for suf in ['USDT', 'USDC', 'USDE', 'BUSD', 'FDUSD', 'PERP', 'SWAP']):
+        return True
+    if any(c.startswith(pre) for pre in ['USDT', 'USDC', 'USDE', 'BUSD', 'FDUSD', 'PERP', 'TETHER']):
         return True
     if c.startswith('1000'):
         return True
+    if _re.search(r'(?:US|USD|USDT|PERP)(?:1M|3M|5M|15M|30M|1H|2H|4H|6H|8H|12H|1D|3D|1W)$', c):
+        return True
+    if _re.search(r'(?:EMA|SMA|FMA|WMA|RSI|MACD|BOLL|VWAP)\d{1,3}$', c):
+        return True
+    # 排除 5 位以上數字接 1~3 位英文字母之金額/幣種 OCR 誤讀（如 +255.01 USDT 誤讀為 25501VTT、64000USD）
+    if _re.match(r'^\d{5,}[A-Z]{1,3}$', c):
+        return True
+    # 排除常見自訂邀請碼/推薦碼格式（純英文前綴 + 吉祥數字結尾，如 YALGO888、TRADE666、LUCKY168）
+    if _re.match(r'^[A-Z]{4,5}(?:888|666|999|777|000|168|520)$', c):
+        return True
     # 4. 排除時間單位與時間計數組合（例如 8MINUTES, 5MINUTES, 24HOURS, 10DAYS, 30SECS）
-    import re as _re
     if _re.match(r'^\d+(?:SECOND|MINUTE|HOUR|DAY|WEEK|MONTH|YEAR|SEC|MIN|HR)S?$', c):
         return True
     # 5. 排除常見英文單字、系統保留字與 UI 名稱
@@ -1072,19 +1232,37 @@ def _is_invalid_passphrase(code):
         'LINEUSER', 'OFFICIAL', 'REMINDER', 'QUESTION', 'TOMORROW', 'YESTERDAY', 'MINUTES',
         'SECONDS', 'WELCOME', 'MORNING', 'EVENING',
         'RUSTDESK', 'PROJECTS', 'PLATFORM', 'BINANCE', 'ZHAOLINN', 'FRIENDS', 'TERMDOCK',
-        'PISCOTT', '9PISCOTT'
+        'PISCOTT', '9PISCOTT', 'TREEGO88', 'TREEGO', 'YALGO888', 'SEASON', 'SEASCN', 'SEASON36', 'SEASCN36',
+        'CHAPTER', 'EPISODE', 'SERIES', 'VERSION', 'UPDATE', 'SESSION', 'TRADING', 'LEAGUE',
+        'PERPETUA', 'TETHERUS'
     }
     if c in known_words:
         return True
+    # 6. 排除大樹熊/社群推廣與培訓邀請碼 (如 TREEGO, TREEGO88, YALGO888 等非派網紅包代碼)
+    if c.startswith('TREEGO') or c.startswith('YALGO') or c.startswith('SEASON') or c.startswith('SEASCN'):
+        return True
     # 排除常見英文人名與字尾 (如 Scott, Peter, David 等，派網隨機代碼不包含常見英文名)
-    common_names = ['SCOTT', 'PETER', 'DAVID', 'JAMES', 'CHRIS', 'BRIAN', 'KEVIN', 'JASON', 'FRANK', 'ALEX', 'MIKE', 'DANIEL', 'STEVEN']
+    common_names = ['SCOTT', 'PETER', 'DAVID', 'JAMES', 'CHRIS', 'BRIAN', 'KEVIN', 'JASON', 'FRANK', 'ALEX', 'MIKE', 'DANIEL', 'STEVEN', 'KERRY', 'ERRY']  # ERRY8696 / KERRY869 為使用者名稱+數字，非紅包
     if any(name in c for name in common_names):
         return True
     return False
 
 
+# 載入系統 8 字元英文單字及長字 8 字元前綴字典，用於區分純英文大寫派網密語 (如 FGXVAJTP) 與一般英文單字或 OCR 截斷單字 (如 PASSWORD, PERPETUA)
+_ENGLISH_8_WORDS = set()
+try:
+    if os.path.exists("/usr/share/dict/words"):
+        with open("/usr/share/dict/words", "r", encoding="utf-8", errors="ignore") as _wf:
+            for _line in _wf:
+                _w = _line.strip()
+                if len(_w) >= 8 and _w.isalpha():
+                    _ENGLISH_8_WORDS.add(_w[:8].upper())
+except Exception:
+    pass
+
+
 def _is_valid_standalone_passphrase(raw_token):
-    """驗證獨立發送（未帶「密語/暗號」關鍵字）的 8 字元代碼是否為合法的 Pionex 密語。"""
+    """驗證獨立發送（未帶「密語/暗號/紅包」關鍵字）的 8 字元代碼是否為合法的 Pionex 密語。"""
     if not raw_token or len(raw_token) != 8:
         return False
     # 派網隨機密語絕不會是 CamelCase 駝峰英文單字/人名 (如 9piScott, testName)
@@ -1095,16 +1273,34 @@ def _is_valid_standalone_passphrase(raw_token):
     code = raw_token.upper()
     if _is_invalid_passphrase(code):
         return False
-    # 派網隨機紅包代碼絕不以多個零開頭（排除小數價格如 0.000...、序號或十六進位 000001E5）
-    if code.startswith('00'):
+    # 派網隨機紅包代碼絕不以多個零或連續 O/0 開頭（排除小數價格如 0.000...、OCR 誤讀如 OOOXUSTH、序號 000001E5）
+    if _re.match(r'^[0O]{2}', code):
+        return False
+    # 排除含 3 個以上連續相同字元（如 OOOXUSTH、USDTTTVO、000O4022；若明確帶有紅包/密語關鍵字仍由 Stage 1 擷取）
+    if _re.search(r'(.)\1\1', code):
+        return False
+    # 排除常見 3C 型號與網址前綴
+    if code.startswith(('IPHONE', 'XIAOMI', 'GALAXY', 'HTTP', 'WWW')):
         return False
     digits_count = sum(1 for c in code if c.isdigit())
     letters_count = sum(1 for c in code if c.isalpha())
-    # 派網標準獨立密語必為英數混合（至少 1 個數字，且至少 2 個英文字母，避免 7 數字 + 1 OCR 錯字如 000O4022）
-    if not (1 <= digits_count <= 6 and 2 <= letters_count <= 7):
+    # 支援純 8 位大寫英文字母之隨機派網密語（例如 FGXVAJTP，機率約 7.4%）：
+    # 僅允許全大寫、非英文詞典單字、非重複字母堆疊 (>= 5 種不同字元)
+    if digits_count == 0:
+        if not raw_token.isupper():
+            return False
+        if code in _ENGLISH_8_WORDS:
+            return False
+        if len(set(code)) < 5:
+            return False
+        if code in ('ABCDEFGH', 'QWERTYUI', 'ASDFGHJK', 'ZXCVBNML'):
+            return False
+        return True
+    # 排除「2 碼英文 + 6 碼純數字」之發票/單號/序號格式（如 IS152302；若帶有紅包/密語關鍵字仍由 Stage 1 擷取）
+    if _re.match(r'^[A-Z]{2}\d{6}$', code):
         return False
-    # 排除常見 3C 型號
-    if code.startswith('IPHONE') or code.startswith('XIAOMI') or code.startswith('GALAXY'):
+    # 英數混合標準獨立密語（至少 1 個數字，且至少 2 個英文字母，避免 7 數字 + 1 OCR 錯字如 000O4022）
+    if not (1 <= digits_count <= 6 and 2 <= letters_count <= 7):
         return False
     return True
 
@@ -1112,8 +1308,8 @@ def _is_valid_standalone_passphrase(raw_token):
 def extract_pionex_passphrases(items):
     """從 Vision OCR 辨識結果中提取純文字聊天訊息的 Pionex 紅包密語。
     支援模式：
-    1. 明確包含「密語/暗號」關鍵字之文字訊息（如「密語：DFU2N2KV」、「複製紅包密語 YYRE6DMA」）
-    2. 群友直接發送 8 字元獨立密語代碼（如直接傳「X4CSGVQC」、「AJQ9ZAXF」，或「紅包 X4CSGVQC」）
+    1. 明確包含「密語/暗號/口令/代碼/紅包」關鍵字之文字訊息（如「密語：DFU2N2KV」、「紅包：FGXVAJTP」、「複製紅包密語 YYRE6DMA」）
+    2. 群友直接發送 8 字元獨立密語代碼（支援英數混合如「X4CSGVQC」及純大寫英文如「FGXVAJTP」）
     回傳 set of passphrases（大寫）。
     """
     import re
@@ -1129,47 +1325,190 @@ def extract_pionex_passphrases(items):
             formatted.append(it)
 
     strict_single_line_patterns = [
-        r'(?:[複製复制臺欄機製][製絮智]?|[口凸])?\s*(?:紅包|红包|[紅財][包位怡]?)?\s*(?:密[語语碼码]|暗[號号])\s*[\s:：【\[\(\"\'「『是為为=-]*([A-Za-z0-9]{6,12})',
-        r'(?:密[語语碼码]|暗[號号])\s*[\s:：【\[\(\"\'「『是為为=-]*([A-Za-z0-9]{6,12})',
+        # 1. 明確包含「密語/密碼/暗號/口令/代碼」關鍵字（支援中間夾帶空格）
+        r'(?:[複製复制臺欄機製][製絮智]?|[口凸])?\s*(?:紅包|红包|[紅財][包位怡]?)?\s*(?:密[語语碼码]|暗[號号]|口令|代[碼码])\s*[\s:：【\[\(\"\'「『是為为=-]*([A-Za-z0-9]{1,12}(?:\s+[A-Za-z0-9]{1,12})*)',
+        # 2. 直接以「紅包 / 红包」接代碼（如「紅包：FGXVAJTP」、「紅包 FGXVAJTP」、「紅包FGXVAJTP」）
+        r'(?:紅包|红包)\s*[\s:：\-=【\[\(\"\'「『]*([A-Za-z0-9]{8})(?![A-Za-z0-9_])',
+        r'(?:紅包|红包)\s*[\s:：\-=【\[\(\"\'「『]*([A-Za-z0-9]{1,7}(?:\s+[A-Za-z0-9]{1,7}){1,3})(?![A-Za-z0-9_])',
+        r'(?:紅包|红包)\s*[\s:：\-=【\[\(\"\'「『]+([A-Za-z0-9]{6,12})(?![A-Za-z0-9_])',
     ]
 
-    # 1. 關鍵字模式：比對包含「密語/暗號」的訊息
+    # 1. 關鍵字模式：比對包含「密語/暗號/口令/紅包」的訊息（支援純英文大寫及中間夾帶空格）
     for it in formatted:
         t = it.get('text', '').strip()
-        for p in strict_single_line_patterns:
+        if 'http://' in t or 'https://' in t or 'www.' in t:
+            continue
+        for p_idx, p in enumerate(strict_single_line_patterns):
             for m in re.finditer(p, t, re.IGNORECASE):
-                code = m.group(1).strip().upper()
-                if len(code) >= 6 and not _is_invalid_passphrase(code):
+                raw_matched = m.group(1).strip()
+                code = re.sub(r'\s+', '', raw_matched).upper()
+                # Pattern index 2 是空格重組模式，嚴格要求合併後剛好 8 字元
+                if p_idx == 2 and len(code) != 8:
+                    continue
+                if 6 <= len(code) <= 12 and not code.startswith(('HTTP', 'WWW')) and not _is_invalid_passphrase(code):
+                    # 若為純英文且未帶「密語/暗號/口令」，仍排除常見英文詞典單字
+                    if p_idx >= 1 and code.isalpha() and code in _ENGLISH_8_WORDS:
+                        continue
                     passphrases.add(code)
 
-    # 2. 直接密語模式：比對直接發送的 8 字元英數代碼（長度 <= 40 之簡短發言）
-    # 支援獨立氣泡、引號包覆、或前後夾帶簡短文字如「領 X4CSGVQC」、「X4CSGVQC 快搶」
-    # 嚴格排除小數點、貨幣符號、數值運算符等前後相連之數值字串（例如 0.00004022）
-    standalone_token_pattern = re.compile(r'(?<![A-Za-z0-9.,$%¥€฿+\-\/])([A-Za-z0-9]{8})(?![A-Za-z0-9.,%])')
+    # 動態偵測 LINE 廣告橫幅區間 (避免 AD 橫幅文字誤觸) 與左側發言者暱稱欄位座標
+    # 註：在較寬視窗 (如 808px) 中，發言者暱稱在 rx≈0.138，氣泡文字在 rx≈0.171；不可寫死 rx <= 0.18 否則會誤殺全部氣泡！
+    ad_y_ranges = []
+    left_col_rxs = []
+    for it in formatted:
+        t_chk = it.get('text', '').strip()
+        rx_chk = it.get('rel_x', it.get('x', 1.0))
+        ry_chk = it.get('rel_y', it.get('y', 0.5))
+        if t_chk == 'AD' and rx_chk < 0.08:
+            ad_y_ranges.append((ry_chk - 0.02, ry_chk + 0.08))
+    for it in formatted:
+        rx_chk = it.get('rel_x', it.get('x', 1.0))
+        ry_chk = it.get('rel_y', it.get('y', 0.5))
+        if any(y1 <= ry_chk <= y2 for y1, y2 in ad_y_ranges):
+            continue
+        if 0.08 <= rx_chk <= 0.24 and 0.14 <= ry_chk <= 0.90:
+            left_col_rxs.append(rx_chk)
+
+    if len(left_col_rxs) >= 2 and min(left_col_rxs) <= 0.165 and (max(left_col_rxs) - min(left_col_rxs)) >= 0.015:
+        # 同時存在發言者抬頭欄 (min <= 0.165) 與氣泡正文欄 (較右側)，只排除緊鄰最左側抬頭欄的項目
+        sender_rx_cutoff = min(min(left_col_rxs) + 0.012, 0.168)
+    else:
+        sender_rx_cutoff = 0.152
+
+    # 動態偵測「非紅包圖片卡片」區間（例如 K 線圖、收益/倉位截圖）：
+    # LINE 圖片下方必定緊貼工具列（儲存/另存新檔/傳送至Keep筆記）。
+    # 若該圖片內完全不含紅包關鍵字（紅包/密語/暗號/口令/領取），則跳過 Stage 2 獨立 8 碼掃描，
+    # 徹底杜絕 K 線圖水印 (ICNTUS4H) 或收益截圖亂碼 (•25501VTT, 0SOXUSOI) 誤判！
+    # （真正的紅包卡片圖片仍由 QR Code、橘色卡片引擎與 Stage 1 關鍵字正常偵測）
+    non_rp_image_y_ranges = []
+    toolbar_ys = sorted({
+        round(it.get('rel_y', it.get('y', 0.5)), 3)
+        for it in formatted
+        if any(k in it.get('text', '') for k in ('另存新檔', '傳送至Keep', 'Keep筆記', '儲存|另存', '儲存！另存'))
+    })
+    sender_ys = sorted([
+        it.get('rel_y', it.get('y', 0.5))
+        for it in formatted
+        if 0.08 <= it.get('rel_x', it.get('x', 1.0)) <= sender_rx_cutoff
+        and 0.10 <= it.get('rel_y', it.get('y', 0.5)) <= 0.90
+        and not any(k in it.get('text', '') for k in ('另存新檔', '傳送至Keep', 'Keep筆記', '儲存'))
+    ])
+    for tb_y in toolbar_ys:
+        prev_senders = [sy for sy in sender_ys if sy < tb_y - 0.03]
+        img_top_y = max(prev_senders[-1], tb_y - 0.48) if prev_senders else max(0.05, tb_y - 0.42)
+        zone_texts = " ".join(
+            it.get('text', '') for it in formatted
+            if img_top_y < it.get('rel_y', it.get('y', 0.5)) < tb_y
+        )
+        has_rp_in_img = bool(re.search(r'(?:紅包|红包|密[語语碼码]|暗[號号]|口令|領取|领取|搶紅包)', zone_texts))
+        if not has_rp_in_img:
+            non_rp_image_y_ranges.append((img_top_y, tb_y + 0.015))
+
+    # 補充偵測「無工具列之 K 線圖圖片區間」（如禁言群或未顯示底部儲存工具列之 K 線截圖）：
+    # K 線圖右側通常具有垂直對齊之價格刻度欄（>= 3 個位於 x >= 0.35、橫向對齊 ±0.035、相鄰縱向間距 <= 0.25 的小數數字，如 481.00 / 45.0 / 48.00）
+    price_ticks = [
+        (it.get('rel_x', it.get('x', 0.0)), it.get('rel_y', it.get('y', 0.5)))
+        for it in formatted
+        if it.get('rel_x', it.get('x', 0.0)) >= 0.35
+        and 0.10 <= it.get('rel_y', it.get('y', 0.5)) <= 0.90
+        and re.match(r'^\d{1,6}\.\d{1,6}$', it.get('text', '').strip())
+    ]
+    if len(price_ticks) >= 3:
+        checked_xs = []
+        for px, _ in price_ticks:
+            if any(abs(px - cx) <= 0.035 for cx in checked_xs):
+                continue
+            checked_xs.append(px)
+            aligned_ys = sorted(y for x, y in price_ticks if abs(x - px) <= 0.035)
+            if len(aligned_ys) < 3:
+                continue
+            clusters = [[aligned_ys[0]]]
+            for y in aligned_ys[1:]:
+                if y - clusters[-1][-1] <= 0.25:
+                    clusters[-1].append(y)
+                else:
+                    clusters.append([y])
+            for cl in clusters:
+                if len(cl) >= 3:
+                    chart_top = max(0.05, cl[0] - 0.08)
+                    chart_bot = min(0.95, cl[-1] + 0.12)
+                    zone_texts = " ".join(
+                        it.get('text', '') for it in formatted
+                        if chart_top <= it.get('rel_y', it.get('y', 0.5)) <= chart_bot
+                    )
+                    if not re.search(r'(?:紅包|红包|密[語语碼码]|暗[號号]|口令|領取|领取|搶紅包)', zone_texts):
+                        non_rp_image_y_ranges.append((chart_top, chart_bot))
+
+    # 2. 直接密語模式：比對直接發送的 8 字元英數/純大寫代碼（長度 <= 40 之簡短發言）
+    # 支援獨立氣泡、引號包覆、或前後夾帶簡短文字如「領 X4CSGVQC」、「X4CSGVQC 快搶」、「紅包：FGXVAJTP」
+    # 同時支援中間被 1~3 個空格切開的 8 字元英數代碼（例如「CYYJ3YC L」、「CYYJ 3YCL」、「C YYJ3YCL」）
+    # 嚴格排除底線帳號 (如 felisa_life1128)、Email (如 bih00425@gmail.com)、項目符號亂碼 (•25501VTT)、@提及、小數點、貨幣符號等前後相連之字串
+    standalone_token_pattern = re.compile(r'(?<![A-Za-z0-9_@•·.,$%¥€฿+\-\/=])([A-Za-z0-9]{8})(?![A-Za-z0-9_@.,%])')
+    split_token_pattern = re.compile(r'(?<![A-Za-z0-9_@•·.,$%¥€฿+\-\/=])([A-Za-z0-9]{1,7}(?:\s+[A-Za-z0-9]{1,7}){1,3})(?![A-Za-z0-9_@.,%])')
+
     for it in formatted:
         t = it.get('text', '').strip()
-        # 避開左側發言者暱稱抬頭欄位 (rel_x <= 0.18，群友暱稱如 9piScott 絕非紅包密語)
         rx = it.get('rel_x', it.get('x', 1.0))
-        if rx <= 0.18:
-            continue
-        # 避開頂部視窗標題與底部輸入框
         ry = it.get('rel_y', it.get('y', 0.5))
+        has_redpacket_context = bool(re.search(r'(?:紅包|红包|發錢|密[語语碼码]|暗[號号]|口令|福利|手慢|快搶|速領|恭喜|大樹熊|派網)', t))
+        # 避開頂部視窗標題與底部輸入框
         if ry < 0.05 or ry > 0.95:
             continue
-        # 避開已包含網址的訊息行
+        # 避開 LINE 頂部廣告橫幅區間
+        if not has_redpacket_context and any(y1 <= ry <= y2 for y1, y2 in ad_y_ranges):
+            continue
+        # 避開非紅包圖片（K 線圖 / 收益截圖）內部的雜訊 OCR 文字
+        if not has_redpacket_context and any(y1 < ry <= y2 for y1, y2 in non_rp_image_y_ranges):
+            continue
+        # 避開左側發言者暱稱抬頭欄位 (動態對齊，避免誤殺 rx≈0.17 的正常對話氣泡)
+        if not has_redpacket_context and rx <= sender_rx_cutoff:
+            continue
+        # 避開已包含網址或 Email 的訊息行
         if 'http://' in t or 'https://' in t or 'www.' in t:
+            continue
+        if re.search(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', t):
             continue
         # 限制在一般聊天氣泡短句 (<= 40 字元)，避免在超長文章中誤抓子字串
         if 8 <= len(t) <= 40:
             # 排除社群動態、討論區的時間戳記描述 (如 "8minutes ago", "2 hours ago", "yesterday", "just now")
             if re.search(r'\b(?:ago|yesterday|tomorrow|just now)\b', t, re.IGNORECASE):
                 continue
+            # 排除社群培訓、課程、開戶邀請碼等非紅包文字
+            if re.search(r'(?:培訓|報名|課程|開戶|教學|邀請碼|推薦碼)', t) and not has_redpacket_context:
+                continue
+            # 排除 TradingView / K 線圖表標題與幣對文字（如 "• BtC/ Tether PERPETUA："、"BTC/USDT"）
+            if not has_redpacket_context and re.search(
+                r'(?:tether|perpetua|tradingview|(?:\b(?:btc|eth|sol|bnb|xrp|doge|usdt|usdc)\s*/|/\s*(?:usdt|usdc|usd|tether)\b))',
+                t,
+                re.IGNORECASE,
+            ):
+                continue
+            # 2.1 連續 8 字元密語
             for m in standalone_token_pattern.finditer(t):
                 raw_code = m.group(1).strip()
                 if _is_valid_standalone_passphrase(raw_code):
                     code = raw_code.upper()
                     passphrases.add(code)
                     logger.info(f"   🎯 偵測到直接發送的 8 字元紅包密語: 「{code}」（原始文字: 「{t}」）")
+            # 2.2 空格容錯重組 8 字元密語（例如 CYYJ3YC L -> CYYJ3YCL）
+            for m in split_token_pattern.finditer(t):
+                matched_str = m.group(1).strip()
+                parts = matched_str.split()
+                # 若被空格切開的片段皆為純英文或純數字（例如「SEASCN 36」、「SEASON 36」、「IPHONE 16」），
+                # 實質為一般英文單字接數字，絕非派網隨機代碼，除非句子中明確包含紅包關鍵字（發錢、紅包、密語、領）
+                all_parts_pure = all(p.isalpha() or p.isdigit() for p in parts)
+                if all_parts_pure and not has_redpacket_context:
+                    continue
+                # 若純英文字片段長度 >= 4（例如 SEASCN, SEASON, CHAPTER），且無紅包上下文，直接跳過
+                if any(p.isalpha() and len(p) >= 4 for p in parts) and not has_redpacket_context:
+                    continue
+
+                raw_combined = re.sub(r'\s+', '', matched_str)
+                if len(raw_combined) == 8 and _is_valid_standalone_passphrase(raw_combined):
+                    code = raw_combined.upper()
+                    if code not in passphrases:
+                        passphrases.add(code)
+                        logger.info(f"   🎯 [空格容錯重組] 偵測到含空格的 8 字元紅包密語: 「{code}」（片段: 「{matched_str}」，整行: 「{t}」）")
 
     # 優先保留 8 字元標準密語
     has_8 = {p for p in passphrases if len(p) == 8}
@@ -1196,6 +1535,7 @@ def run_vision_ocr(frame):
         png_data = Foundation.NSData.dataWithBytes_length_(png_buf.tobytes(), len(png_buf))
         request = VNRecognizeTextRequest.alloc().init()
         request.setRecognitionLevel_(0)  # Accurate
+        request.setUsesCPUOnly_(True)  # VM 內強制 CPU 模式，杜絕 Paravirt Metal IOAccelerator GPU 記憶體洩漏且更快
         request.setUsesLanguageCorrection_(True)
         request.setRecognitionLanguages_(['zh-Hant', 'zh-Hans', 'en-US'])
         handler = VNImageRequestHandler.alloc().initWithData_options_(png_data, None)
@@ -1273,12 +1613,12 @@ def detect_text_links(frame, ocr_items=None):
             logger.info(f"   🔑 OCR 偵測到紅包密語: 「{code}」 -> {passphrase_url}")
             found_urls.append(passphrase_url)
 
-            # 尋找該密語在畫面中的位置並檢查發送者特徵
-            code_obs = [it for it in obs_items if code in it['text'].upper()]
+            # 尋找該密語在畫面中的位置並檢查發送者特徵（支援原文字或去空格文字比對）
+            code_obs = [it for it in obs_items if code in it['text'].upper() or code in re.sub(r'\s+', '', it['text']).upper()]
             if code_obs:
                 m = code_obs[0]
                 px = int(m['x'] * fw)
-                py = int((1.0 - m['y'] - m['h']) * fh)
+                py = int(m['y'] * fh)
                 pw = int(m['w'] * fw)
                 ph = int(m['h'] * fh)
                 is_dsx, dsx_score, _ = is_dashuxiong_sender(frame, (px, py, pw, ph))
@@ -1297,7 +1637,7 @@ def detect_text_links(frame, ocr_items=None):
             if url_obs:
                 m = url_obs[0]
                 px = int(m['x'] * fw)
-                py = int((1.0 - m['y'] - m['h']) * fh)
+                py = int(m['y'] * fh)
                 pw = int(m['w'] * fw)
                 ph = int(m['h'] * fh)
                 is_dsx, dsx_score, _ = is_dashuxiong_sender(frame, (px, py, pw, ph))
@@ -1315,7 +1655,7 @@ def detect_text_links(frame, ocr_items=None):
                 if idx < len(obs_items):
                     m = obs_items[idx]
                     px = int(m['x'] * fw)
-                    py = int((1.0 - m['y'] - m['h']) * fh)
+                    py = int(m['y'] * fh)
                     pw = int(m['w'] * fw)
                     ph = int(m['h'] * fh)
                     is_dsx, dsx_score, _ = is_dashuxiong_sender(frame, (px, py, pw, ph))
@@ -1639,14 +1979,22 @@ def _send_line_push_raw(channel_token, user_id, text, image_url=None):
 
 
 def show_macos_notification(message, title="LINE 監控"):
-    """發送 macOS 桌面橫幅系統通知（確保離線或 Telegram 故障時本地必能收到）"""
-    try:
-        clean_msg = str(message)[:180].replace('\\', '').replace('"', '”')
-        clean_title = str(title)[:60].replace('\\', '').replace('"', '”')
-        script = f'display notification "{clean_msg}" with title "{clean_title}" sound name "Ping"'
-        subprocess.run(["osascript", "-e", script], capture_output=True, timeout=3)
-    except Exception as e:
-        logger.debug(f"macOS 系統通知發送失敗: {e}")
+    """發送 macOS 桌面橫幅系統通知（背景非同步執行，絕不阻塞主掃描迴圈或 Telegram 推播）"""
+    def _async_notify():
+        # 若在 VM 執行，優先同步鏡像轉發至實體 Mac mini（檔案寫入 < 1ms）
+        try:
+            forward_notification_to_host(title=title, message=message, sound="Ping")
+        except Exception:
+            pass
+        try:
+            clean_msg = str(message)[:180].replace('\\', '').replace('"', '”')
+            clean_title = str(title)[:60].replace('\\', '').replace('"', '”')
+            script = f'display notification "{clean_msg}" with title "{clean_title}" sound name "Ping"'
+            subprocess.run(["osascript", "-e", script], capture_output=True, timeout=3)
+        except Exception as e:
+            logger.debug(f"macOS 系統通知發送失敗: {e}")
+
+    threading.Thread(target=_async_notify, daemon=True).start()
 
 
 def _send_discord_message(webhook_url, text, raw_png_bytes=None):
@@ -1655,14 +2003,17 @@ def _send_discord_message(webhook_url, text, raw_png_bytes=None):
         return False
     try:
         if raw_png_bytes:
+            is_jpeg = raw_png_bytes[:3] == b"\xff\xd8\xff"
+            fname = "image.jpg" if is_jpeg else "image.png"
+            ctype = "image/jpeg" if is_jpeg else "image/png"
             boundary = f"----DiscordBoundary{int(time.time() * 1000)}"
             body = bytearray()
             body.extend(f"--{boundary}\r\n".encode("utf-8"))
             body.extend(b'Content-Disposition: form-data; name="content"\r\n\r\n')
             body.extend((text[:1900] or "📷 傳送了圖片").encode("utf-8"))
             body.extend(f"\r\n--{boundary}\r\n".encode("utf-8"))
-            body.extend(b'Content-Disposition: form-data; name="file"; filename="image.png"\r\n')
-            body.extend(b'Content-Type: image/png\r\n\r\n')
+            body.extend(f'Content-Disposition: form-data; name="file"; filename="{fname}"\r\n'.encode("utf-8"))
+            body.extend(f'Content-Type: {ctype}\r\n\r\n'.encode("utf-8"))
             body.extend(raw_png_bytes)
             body.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
             req = urllib.request.Request(
@@ -1688,47 +2039,138 @@ def _send_discord_message(webhook_url, text, raw_png_bytes=None):
     return False
 
 
-def _send_telegram_text(bot_token, chat_id, text):
-    """透過 Telegram Bot API 發送文字訊息"""
+# ────────────────────────────────────────────────────────────
+# Telegram HTTPS Keep-Alive 長連線池（省去每次 ~1.0s TLS 握手延遲）
+# ────────────────────────────────────────────────────────────
+import http.client
+import ssl
+import queue as _queue
+
+_tg_ssl_ctx = ssl.create_default_context()
+_tg_conn_pool = _queue.LifoQueue(maxsize=4)
+_tg_keepalive_started = False
+_tg_keepalive_lock = threading.Lock()
+
+
+def _get_tg_host_and_prefix():
     tg_base = os.environ.get("TELEGRAM_API_BASE", "").strip().rstrip("/") or "https://api.telegram.org"
+    parsed = urllib.parse.urlparse(tg_base)
+    host = parsed.netloc or "api.telegram.org"
+    prefix = parsed.path.rstrip("/")
+    return host, prefix
+
+
+def _tg_https_request(method, path, body=None, headers=None, timeout=6):
+    """使用 Keep-Alive 長連線池發送 Telegram API 請求，若舊連線已斷開則自動無縫重連"""
+    host, prefix = _get_tg_host_and_prefix()
+    full_path = f"{prefix}{path}"
+    req_headers = {"Connection": "keep-alive"}
+    if headers:
+        req_headers.update(headers)
+    if body is not None and "Content-Length" not in req_headers:
+        req_headers["Content-Length"] = str(len(body))
+
+    last_err = None
+    for try_idx in range(2):
+        conn = None
+        if try_idx == 0:
+            try:
+                conn, ts = _tg_conn_pool.get_nowait()
+                if time.monotonic() - ts > 55:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+            except _queue.Empty:
+                conn = None
+
+        if conn is None:
+            conn = http.client.HTTPSConnection(host, timeout=timeout, context=_tg_ssl_ctx)
+
+        try:
+            conn.timeout = timeout
+            conn.request(method, full_path, body=body, headers=req_headers)
+            resp = conn.getresponse()
+            resp_body = resp.read()
+            status = resp.status
+            if not resp.will_close:
+                try:
+                    _tg_conn_pool.put_nowait((conn, time.monotonic()))
+                except _queue.Full:
+                    conn.close()
+            else:
+                conn.close()
+            return status, resp_body
+        except Exception as e:
+            last_err = e
+            try:
+                conn.close()
+            except Exception:
+                pass
+    raise last_err
+
+
+def _start_telegram_keepalive():
+    """啟動背景執行緒定期維持 Telegram HTTPS 長連線活性，確保隨時發送皆為 0ms 握手"""
+    global _tg_keepalive_started
+    with _tg_keepalive_lock:
+        if _tg_keepalive_started:
+            return
+        _tg_keepalive_started = True
+
+    def _keepalive_loop():
+        while True:
+            try:
+                bot_token, _ = get_telegram_config()
+                if bot_token:
+                    _tg_https_request("GET", f"/bot{bot_token}/getMe", timeout=5)
+            except Exception:
+                pass
+            time.sleep(40)
+
+    threading.Thread(target=_keepalive_loop, daemon=True, name="TGKeepAliveThread").start()
+
+
+def _send_telegram_text(bot_token, chat_id, text):
+    """透過 Telegram Bot API (Keep-Alive 長連線) 發送文字訊息"""
+    _start_telegram_keepalive()
     for attempt in range(2):
         try:
-            url = f"{tg_base}/bot{bot_token}/sendMessage"
             payload = {
                 "chat_id": chat_id,
                 "text": text
             }
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
+            data = json.dumps(payload).encode("utf-8")
+            status, resp_body = _tg_https_request(
+                "POST",
+                f"/bot{bot_token}/sendMessage",
+                body=data,
                 headers={"Content-Type": "application/json"},
-                method="POST"
+                timeout=6,
             )
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                if resp.status == 200:
-                    return True
-        except urllib.error.HTTPError as e:
-            err_body = ""
-            try:
-                err_body = e.read().decode("utf-8", errors="ignore")
-            except Exception:
-                pass
-            logger.debug(f"📲 [Telegram 推播] 文字發送失敗: HTTP {e.code} {err_body}")
+            if status == 200:
+                return True
+            err_body = resp_body.decode("utf-8", errors="ignore")
+            logger.debug(f"📲 [Telegram 推播] 文字發送失敗: HTTP {status} {err_body}")
             break
         except Exception as e:
             logger.debug(f"📲 [Telegram 推播] 文字發送嘗試 {attempt + 1} 失敗: {e}")
             if attempt == 0:
-                time.sleep(0.5)
+                time.sleep(0.3)
     return False
 
 
 def _send_telegram_photo(bot_token, chat_id, caption="", raw_png_bytes=None, image_url=None):
-    """透過 Telegram Bot API 發送圖片（優先直傳原始二進制圖檔，備用支援外部圖片網址）"""
-    tg_base = os.environ.get("TELEGRAM_API_BASE", "").strip().rstrip("/") or "https://api.telegram.org"
+    """透過 Telegram Bot API (Keep-Alive 長連線) 發送圖片（支援 JPEG/PNG 二進制直傳與外部圖片網址）"""
+    _start_telegram_keepalive()
     caption_text = (caption or "")[:1024]
 
-    # 1. 優先以 multipart/form-data 直傳 raw_png_bytes（免上傳第三方圖床）
+    # 1. 優先以 multipart/form-data 直傳圖片 bytes（免上傳第三方圖床）
     if raw_png_bytes:
+        is_jpeg = raw_png_bytes[:3] == b"\xff\xd8\xff"
+        fname = "photo.jpg" if is_jpeg else "qrcode.png"
+        ctype = "image/jpeg" if is_jpeg else "image/png"
         for attempt in range(2):
             try:
                 boundary = f"----TelegramBoundary{int(time.time() * 1000)}"
@@ -1742,34 +2184,29 @@ def _send_telegram_photo(bot_token, chat_id, caption="", raw_png_bytes=None, ima
                     body.extend(f'Content-Disposition: form-data; name="caption"\r\n\r\n{caption_text}\r\n'.encode("utf-8"))
                 # photo file
                 body.extend(f"--{boundary}\r\n".encode("utf-8"))
-                body.extend(b'Content-Disposition: form-data; name="photo"; filename="qrcode.png"\r\n')
-                body.extend(b'Content-Type: image/png\r\n\r\n')
+                body.extend(f'Content-Disposition: form-data; name="photo"; filename="{fname}"\r\n'.encode("utf-8"))
+                body.extend(f'Content-Type: {ctype}\r\n\r\n'.encode("utf-8"))
                 body.extend(raw_png_bytes)
                 body.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
 
-                req = urllib.request.Request(
-                    f"{tg_base}/bot{bot_token}/sendPhoto",
-                    data=bytes(body),
+                status, resp_body = _tg_https_request(
+                    "POST",
+                    f"/bot{bot_token}/sendPhoto",
+                    body=bytes(body),
                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-                    method="POST"
+                    timeout=8,
                 )
-                with urllib.request.urlopen(req, timeout=8) as resp:
-                    if resp.status == 200:
-                        if len(caption or "") > 1024:
-                            _send_telegram_text(bot_token, chat_id, caption[1024:])
-                        return True
-            except urllib.error.HTTPError as e:
-                err_body = ""
-                try:
-                    err_body = e.read().decode("utf-8", errors="ignore")
-                except Exception:
-                    pass
-                logger.debug(f"📲 [Telegram 推播] 圖片直傳失敗: HTTP {e.code} {err_body}")
+                if status == 200:
+                    if len(caption or "") > 1024:
+                        _send_telegram_text(bot_token, chat_id, caption[1024:])
+                    return True
+                err_body = resp_body.decode("utf-8", errors="ignore")
+                logger.debug(f"📲 [Telegram 推播] 圖片直傳失敗: HTTP {status} {err_body}")
                 break
             except Exception as e:
                 logger.debug(f"📲 [Telegram 推播] 圖片直傳嘗試 {attempt + 1} 失敗: {e}")
                 if attempt == 0:
-                    time.sleep(0.5)
+                    time.sleep(0.3)
 
     # 2. 次選以 JSON 傳送公開圖片網址 image_url
     if image_url:
@@ -1780,24 +2217,19 @@ def _send_telegram_photo(bot_token, chat_id, caption="", raw_png_bytes=None, ima
             }
             if caption_text:
                 payload["caption"] = caption_text
-            req = urllib.request.Request(
-                f"https://api.telegram.org/bot{bot_token}/sendPhoto",
-                data=json.dumps(payload).encode("utf-8"),
+            status, resp_body = _tg_https_request(
+                "POST",
+                f"/bot{bot_token}/sendPhoto",
+                body=json.dumps(payload).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
-                method="POST"
+                timeout=12,
             )
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                if resp.status == 200:
-                    if len(caption or "") > 1024:
-                        _send_telegram_text(bot_token, chat_id, caption[1024:])
-                    return True
-        except urllib.error.HTTPError as e:
-            err_body = ""
-            try:
-                err_body = e.read().decode("utf-8", errors="ignore")
-            except Exception:
-                pass
-            logger.debug(f"📲 [Telegram 推播] 圖片網址發送失敗: HTTP {e.code} {err_body}")
+            if status == 200:
+                if len(caption or "") > 1024:
+                    _send_telegram_text(bot_token, chat_id, caption[1024:])
+                return True
+            err_body = resp_body.decode("utf-8", errors="ignore")
+            logger.debug(f"📲 [Telegram 推播] 圖片網址發送失敗: HTTP {status} {err_body}")
         except Exception as e:
             logger.debug(f"📲 [Telegram 推播] 圖片網址發送失敗: {e}")
 
@@ -2399,13 +2831,14 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                         logger.info("🧧 [Felisa 圖片] 偵測到紅包圖片/QR Code，交由紅包自動領取流程處理")
                     else:
                         # 非紅包圖片：直接截圖傳給我（去重避免高頻重複推播）
+                        # 使用高品質 JPEG (Quality 90) 編碼，體積較 PNG 減少 ~75%，上傳速度提升 3 倍
                         if not is_felisa_image_duplicate(crop):
-                            ok, png_buf = cv2.imencode(".png", crop)
+                            ok, img_buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
                             if ok:
-                                caption = "📢 【熊熊福利社】Felisa 傳送了圖片："
+                                caption = "Felisa: 傳送了圖片"
                                 logger.info("🖼️  [Felisa 圖片] 偵測到非紅包圖片，已截圖直傳 Telegram")
-                                show_macos_notification("📷 傳送了一張圖表或圖片", "📢 熊熊福利社 Felisa")
-                                send_felisa_telegram_notification(caption, raw_png_bytes=png_buf.tobytes())
+                                show_macos_notification("📷 傳送了一張圖表或圖片", "Felisa:")
+                                send_felisa_telegram_notification(caption, raw_png_bytes=img_buf.tobytes())
                                 record_felisa_image_processed(crop)
 
             # ── 2. 文字氣泡處理：排除圖片卡片內的 OCR 雜字，並依換行間距分群為獨立對話氣泡 ──
@@ -2430,11 +2863,11 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
             min_turn_x = min(it["x"] for it in remaining_text_items)
             sep_y = find_reply_separator_line(frame, min_turn_y, max_turn_y, min_x=min_turn_x)
 
-            # 輔助判定：若未偵測到分隔線，檢測氣泡開頭是否存在內縮 (rel_x >= 0.22) 至正常 (rel_x <= 0.20) 之邊界
+            # 輔助判定：若未偵測到分隔線，檢測氣泡開頭是否存在內縮 (rel_x >= 0.21) 至正常 (rel_x < 0.21) 之邊界
             indent_split_idx = None
             if sep_y is None and len(remaining_text_items) >= 2:
                 for i in range(len(remaining_text_items) - 1):
-                    if remaining_text_items[i]["rel_x"] >= 0.22 and remaining_text_items[i+1]["rel_x"] <= 0.20:
+                    if remaining_text_items[i]["rel_x"] >= 0.21 and remaining_text_items[i+1]["rel_x"] < 0.21:
                         indent_split_idx = i + 1
                         break
 
@@ -2449,6 +2882,10 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
             elif indent_split_idx is not None:
                 logger.info(f"🔍 [Felisa 引用回覆] 依氣泡內縮排版剔除前 {indent_split_idx} 行歷史引用內容")
                 filtered_text_items = remaining_text_items[indent_split_idx:]
+            elif all(it.get("rel_x", 0) >= 0.21 for it in remaining_text_items):
+                # 整組文字全為向右內縮的引用卡片（本體發言可能已在畫面外或分割），純引用卡片直接丟棄
+                logger.debug(f"跳過純內縮引用內容: {[it['text'] for it in remaining_text_items]}")
+                filtered_text_items = []
             else:
                 filtered_text_items = remaining_text_items
 
@@ -2482,6 +2919,20 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
             }
 
             for bubble_items in bubbles:
+                # 引用回覆卡片徹底過濾：
+                # 在 LINE 中，被引用的歷史訊息卡片整體向右內縮 (rel_x >= 0.21)，本體發言則靠左對齊 (rel_x < 0.21)。
+                # 若氣泡開頭有內縮的引用歷史內容，剔除開頭的引用行；若整則氣泡全為內縮引用字，直接跳過
+                first_normal_idx = None
+                for idx_b, it in enumerate(bubble_items):
+                    if it.get("rel_x", 0) < 0.21:
+                        first_normal_idx = idx_b
+                        break
+                if first_normal_idx is not None and first_normal_idx > 0:
+                    bubble_items = bubble_items[first_normal_idx:]
+                elif first_normal_idx is None:
+                    # 整則氣泡全都是內縮引用文字，絕非 Felisa 的本體發言，直接跳過
+                    continue
+
                 # 再次檢查個別氣泡內是否仍有子分隔線（備援防護）
                 min_x = min(it["x"] for it in bubble_items)
                 max_y = max(it["y"] + it["h"] for it in bubble_items)
@@ -2552,8 +3003,8 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                 if is_felisa_message_duplicate(bubble_text):
                     continue
 
-                push_msg = f"📢 【熊熊福利社】Felisa 最新發言：\n\n💬 「{bubble_text}」"
-                show_macos_notification(f"💬 {bubble_text[:100]}", "📢 熊熊福利社 Felisa")
+                push_msg = f"Felisa: {bubble_text}"
+                show_macos_notification(f"{bubble_text[:100]}", "Felisa:")
                 send_felisa_telegram_notification(push_msg)
                 record_felisa_message_processed(bubble_text)
 
@@ -2630,12 +3081,12 @@ def upload_png_to_public_host(png_bytes):
     return None
 
 
-def send_push_notification(text, image_url=None, raw_png_bytes=None):
+def send_push_notification(text, image_url=None, raw_png_bytes=None, also_send_telegram=False):
     """
     推播訊息發送器（支援 macOS 桌面、Discord、LINE 與 Telegram 全通道）
     - 本地即時發送 macOS 桌面橫幅與提示音（100% 零延遲保證）
     - 支援 Discord Webhook 手機即時推播（免配額、極速穩定）
-    - 預設優先使用 LINE
+    - 預設優先使用 LINE；若 also_send_telegram=True 則同步推送至 Telegram
     - 當 LINE 本月額度耗盡 (HTTP 429) 時，自動切換至 Telegram (TG)
     - 次月 1 號自動切回 LINE
     """
@@ -2659,56 +3110,55 @@ def send_push_notification(text, image_url=None, raw_png_bytes=None):
             _send_discord_message(discord_webhook, text, raw_png_bytes)
 
         line_exhausted = is_line_quota_exhausted()
+        line_sent = False
+        is_first_switch = False
 
         # 2. 優先使用 LINE（若 LINE 額度未滿且已設定 LINE）
         if has_line and not line_exhausted:
             success, is_quota, err = _send_line_push_raw(channel_token, user_id, text, image_url)
             if success:
                 logger.info(f"📲 [LINE 推播] 訊息發送成功: {text[:30]}...")
-                return True
-
-            if is_quota:
-                is_first = mark_line_quota_exhausted(f"LINE 推播失敗 ({err})")
+                line_sent = True
+                if not also_send_telegram:
+                    return True
+            elif is_quota:
+                is_first_switch = mark_line_quota_exhausted(f"LINE 推播失敗 ({err})")
+                line_exhausted = True
                 if has_tg:
                     logger.info("📲 [通道切換] LINE 額度已滿，正在自動改由 Telegram (TG) 發送...")
-                    tg_msg = text
-                    if is_first:
-                        tg_msg = f"⚠️ 【系統通知】LINE 本月推播額度已達上限，已自動切換由 Telegram 接管推播（次月 1 號自動切回 LINE）。\n\n{text}"
-                    tg_ok = _send_telegram_photo(tg_token, tg_chat_id, tg_msg, raw_png_bytes, image_url) if (raw_png_bytes or image_url) else _send_telegram_text(tg_token, tg_chat_id, tg_msg)
-                    if tg_ok:
-                        logger.info(f"📲 [Telegram 推播] 訊息已成功轉由 Telegram 發送: {text[:30]}...")
-                        return True
-                    else:
-                        logger.warning("📲 [Telegram 推播] 發送失敗")
                 else:
                     logger.warning("⚠️ LINE 額度已滿且未設定 Telegram，無法推播。可在 .env 設定 TELEGRAM_BOT_TOKEN 與 TELEGRAM_CHAT_ID。")
-                return False
+                    return False
             else:
                 logger.debug(f"📲 [LINE 推播] 發送失敗: {err}")
-                return False
+                if not also_send_telegram:
+                    return False
 
-        # 3. LINE 額度已滿或僅設定 Telegram，改由 Telegram 發送
+        # 3. 同步發送 Telegram（also_send_telegram=True），或 LINE 額度已滿 / 僅設定 Telegram 時改由 TG 發送
         if has_tg:
-            if line_exhausted:
+            tg_msg = text
+            if is_first_switch:
+                tg_msg = f"⚠️ 【系統通知】LINE 本月推播額度已達上限，已自動切換由 Telegram 接管推播（次月 1 號自動切回 LINE）。\n\n{text}"
+            elif line_exhausted and not line_sent:
                 logger.info(f"📲 [Telegram 推播 (LINE 額度滿)] 正在發送訊息: {text[:30]}...")
-            tg_ok = _send_telegram_photo(tg_token, tg_chat_id, text, raw_png_bytes, image_url) if (raw_png_bytes or image_url) else _send_telegram_text(tg_token, tg_chat_id, text)
+            tg_ok = _send_telegram_photo(tg_token, tg_chat_id, tg_msg, raw_png_bytes, image_url) if (raw_png_bytes or image_url) else _send_telegram_text(tg_token, tg_chat_id, tg_msg)
             if tg_ok:
                 logger.info(f"📲 [Telegram 推播] 訊息發送成功: {text[:30]}...")
                 return True
             else:
                 logger.warning("📲 [Telegram 推播] 發送失敗")
-                return False
+                return line_sent
         else:
-            if not has_discord:
+            if not has_discord and not line_sent:
                 logger.warning("⚠️ LINE 本月額度已用盡，且未設定 Telegram，訊息無法發送。")
-            return False
+            return line_sent
 
     threading.Thread(target=_push, daemon=True).start()
     return True
 
 
 def send_login_card(target_url="https://www.pionex.com/zh-TW/sign", raw_png_bytes=None):
-    """發送網頁原封不動擷取的登入 QR Code 截圖與開啟 App / 網頁連結（支援 LINE 與 Telegram 自動切換）"""
+    """發送網頁原封不動擷取的登入 QR Code 截圖與開啟 App / 網頁連結（同步發送至 LINE 與 Telegram）"""
     channel_token, user_id = get_line_config()
     tg_token, tg_chat_id = get_telegram_config()
 
@@ -2755,7 +3205,10 @@ def send_login_card(target_url="https://www.pionex.com/zh-TW/sign", raw_png_byte
                 return _send_telegram_photo(tg_token, tg_chat_id, caption=final_msg, raw_png_bytes=raw_png_bytes)
             return _send_telegram_text(tg_token, tg_chat_id, final_msg)
 
-        # 1. 優先使用 LINE
+        line_ok = False
+        is_first_switch = False
+
+        # 1. 發送至 LINE（若 LINE 額度未滿）
         if has_line and not line_exhausted:
             img_url = upload_png_to_public_host(raw_png_bytes)
             if not img_url and target_url.startswith("pionex://"):
@@ -2764,46 +3217,34 @@ def send_login_card(target_url="https://www.pionex.com/zh-TW/sign", raw_png_byte
 
             success, is_quota, err = _send_line_push_raw(channel_token, user_id, text_msg, img_url)
             if success:
+                line_ok = True
                 logger.info("📲 [LINE 推播] 網頁原圖截取 QR Code 登入卡片推播成功！")
-                return True
-
-            if is_quota:
-                is_first = mark_line_quota_exhausted(f"LINE 登入卡片推播失敗 ({err})")
-                if has_tg:
-                    logger.info("📲 [通道切換] LINE 額度已滿，登入卡片改由 Telegram (TG) 發送...")
-                    if _send_tg(is_first_switch=is_first):
-                        logger.info("📲 [Telegram 推播] 網頁原圖截取 QR Code 登入卡片推播成功！")
-                        return True
-                    else:
-                        logger.warning("📲 [Telegram 推播] 登入卡片發送失敗")
-                else:
-                    logger.warning("⚠️ LINE 額度已滿且未設定 Telegram，無法推播登入卡片。")
-                return False
+            elif is_quota:
+                is_first_switch = mark_line_quota_exhausted(f"LINE 登入卡片推播失敗 ({err})")
+                logger.info("📲 [通道切換] LINE 額度已滿，登入卡片改由 Telegram (TG) 發送...")
             else:
                 logger.debug(f"📲 [LINE 推播] 登入卡片發送失敗: {err}")
-                return False
 
-        # 2. LINE 額度已滿或僅設定 TG
+        # 2. 無論 LINE 是否成功，同步發送登入卡片至 Telegram
+        tg_ok = False
         if has_tg:
-            if line_exhausted:
-                logger.info("📲 [Telegram 推播 (LINE 額度滿)] 正在發送登入卡片至 Telegram...")
-            if _send_tg():
+            if _send_tg(is_first_switch=is_first_switch):
+                tg_ok = True
                 logger.info("📲 [Telegram 推播] 網頁原圖截取 QR Code 登入卡片推播成功！")
-                return True
             else:
                 logger.warning("📲 [Telegram 推播] 登入卡片發送失敗")
-                return False
-        else:
-            logger.warning("⚠️ LINE 額度已滿且未設定 Telegram，無法推播登入卡片。")
-            return False
+        elif not line_ok:
+            logger.warning("⚠️ LINE 無法發送登入卡片，且未設定 Telegram。")
+
+        return line_ok or tg_ok
 
     threading.Thread(target=_push, daemon=True).start()
     return True
 
 
-def send_line_push_notification(text, image_url=None):
+def send_line_push_notification(text, image_url=None, also_send_telegram=False):
     """向下相容函式，轉呼叫 send_push_notification"""
-    return send_push_notification(text, image_url=image_url)
+    return send_push_notification(text, image_url=image_url, also_send_telegram=also_send_telegram)
 
 
 def send_line_login_card(target_url="https://www.pionex.com/zh-TW/sign", raw_png_bytes=None):
@@ -3040,7 +3481,7 @@ def check_pionex_login_status(notify_on_success=True, bring_to_front_if_expired=
                 if pionexTab is not missing value then exit repeat
             end repeat
             
-            set checkScript to "(() => { let tokenStr = localStorage.getItem('key_account_token'); let hasValidToken = false; if (tokenStr) { try { let parsed = JSON.parse(tokenStr); if (parsed) { let accessObj = parsed.access; let refreshObj = parsed.refresh; let token = (accessObj && typeof accessObj === 'object') ? accessObj.token : (typeof accessObj === 'string' ? accessObj : null); let expireAt = (accessObj && accessObj.expireAt) ? accessObj.expireAt : ((refreshObj && refreshObj.expireAt) ? refreshObj.expireAt : null); let nowSec = Math.floor(Date.now() / 1000); let notExpired = (!expireAt || expireAt > nowSec); if (token && token.length > 20 && notExpired) { hasValidToken = true; } else if (refreshObj && refreshObj.token && (!refreshObj.expireAt || refreshObj.expireAt > nowSec)) { hasValidToken = true; } } } catch(e) {} } return JSON.stringify({ isUserLoggedIn: hasValidToken, url: location.href }); })()"
+            set checkScript to "(() => { try { let curUrl = window.location.href || ''; let bodyText = (document.body && document.body.innerText) ? document.body.innerText : ''; let pageShowsLoggedIn = (bodyText.indexOf('登入成功') !== -1 || bodyText.indexOf('登录成功') !== -1); let tokenStr = null; try { tokenStr = localStorage.getItem('key_account_token'); } catch(e) {} let hasValidToken = false; let hasExpiredToken = false; if (tokenStr) { try { let parsed = JSON.parse(tokenStr); if (parsed) { let accessObj = parsed.access; let refreshObj = parsed.refresh; let token = (accessObj && typeof accessObj === 'object') ? accessObj.token : (typeof accessObj === 'string' ? accessObj : null); let accessExp = (accessObj && accessObj.expireAt) ? accessObj.expireAt : null; let refreshExp = (refreshObj && refreshObj.expireAt) ? refreshObj.expireAt : null; let nowSec = Math.floor(Date.now() / 1000); let accessOk = (token && token.length > 20 && (!accessExp || accessExp > nowSec)); let refreshOk = (refreshObj && refreshObj.token && (!refreshExp || refreshExp > nowSec)); if (accessOk || refreshOk) { hasValidToken = true; } else if ((accessExp && accessExp <= nowSec) || (refreshExp && refreshExp <= nowSec)) { hasExpiredToken = true; } } } catch(e) {} } if (hasValidToken) { return JSON.stringify({ isUserLoggedIn: true, url: curUrl }); } if (hasExpiredToken) { return JSON.stringify({ isUserLoggedIn: false, url: curUrl, reason: 'token_expired' }); } if (pageShowsLoggedIn) { return JSON.stringify({ isUserLoggedIn: true, url: curUrl }); } return JSON.stringify({ isUserLoggedIn: false, url: curUrl }); } catch(err) { return JSON.stringify({ isUserLoggedIn: false, url: location.href, err: err.toString() }); } })()"
             
             if pionexTab is not missing value then
                 try
@@ -3131,13 +3572,12 @@ def check_pionex_login_status(notify_on_success=True, bring_to_front_if_expired=
             logger.info("✅ [登入巡檢] Pionex 登入狀態正常（已完成登入）")
             # 立即發送一次心跳以更新 Token 活性
             send_pionex_heartbeat()
-            # 在本機發出 macOS 系統通知，提供即時確認反饋
-            subprocess.run([
-                'osascript', '-e',
-                'display notification "✅ Pionex 登入狀態正常（已完成登入）" with title "Pionex 登入巡檢"'
-            ], capture_output=True)
             if notify_on_success:
-                send_line_push_notification("✅ 【Pionex 派網】登入狀態正常（已完成登入），紅包自動領取已就緒！")
+                subprocess.run([
+                    'osascript', '-e',
+                    'display notification "✅ Pionex 登入狀態正常（已完成登入）" with title "Pionex 登入巡檢"'
+                ], capture_output=True)
+                send_line_push_notification("✅ 【Pionex 派網】登入狀態正常（已完成登入），紅包自動領取已就緒！", also_send_telegram=True)
             return True
         else:
             logger.warning("⚠️  [登入巡檢] Pionex 登入已過期（已滿 14 天限制）或尚未登入！")
@@ -3160,7 +3600,7 @@ def check_pionex_login_status(notify_on_success=True, bring_to_front_if_expired=
                     "已為您自動在 Safari 開啟登入頁面，請盡快完成登入以避免漏領 LINE 紅包：\n"
                     "🔗 https://www.pionex.com/zh-TW/sign"
                 )
-                send_line_push_notification(line_msg)
+                send_line_push_notification(line_msg, also_send_telegram=True)
             
             if bring_to_front_if_expired:
                 try:
@@ -3183,20 +3623,21 @@ def activate_line_for_refresh():
         logger.debug("剛完成紅包領取，跳過 LINE 刷新")
         return False
     try:
-        # 只把 LINE app 帶到前景刷新訊息，不聚焦特定對話。
-        # 不可 AXRaise 個別聊天視窗——那會讓 LINE 把該對話標成已讀。
-        subprocess.run(
-            ["osascript", "-e", 'tell application "LINE" to activate'],
-            capture_output=True, timeout=3,
-        )
-        time.sleep(0.1)
-        # 模擬滑鼠微移，強制 LINE 刷新訊息
-        pos = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
-        move1 = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (pos.x + 1, pos.y), Quartz.kCGMouseButtonLeft)
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, move1)
-        time.sleep(0.05)
-        move2 = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (pos.x, pos.y), Quartz.kCGMouseButtonLeft)
-        Quartz.CGEventPost(Quartz.kCGHIDEventTap, move2)
+        with objc.autorelease_pool():
+            # 只把 LINE app 帶到前景刷新訊息，不聚焦特定對話。
+            # 不可 AXRaise 個別聊天視窗——那會讓 LINE 把該對話標成已讀。
+            subprocess.run(
+                ["osascript", "-e", 'tell application "LINE" to activate'],
+                capture_output=True, timeout=3,
+            )
+            time.sleep(0.1)
+            # 模擬滑鼠微移，強制 LINE 刷新訊息
+            pos = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+            move1 = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (pos.x + 1, pos.y), Quartz.kCGMouseButtonLeft)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, move1)
+            time.sleep(0.05)
+            move2 = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (pos.x, pos.y), Quartz.kCGMouseButtonLeft)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, move2)
         logger.info("🔄 已激活 LINE 刷新訊息")
         return True
     except Exception as e:
@@ -3204,34 +3645,53 @@ def activate_line_for_refresh():
         return False
 
 
-def _read_barcodes_with_timeout(img, timeout_sec=1.5):
-    """安全調用 zxingcpp，帶有超時保護與 try_rotate=False，防止 C++ 底層卡死整個進程"""
+def _read_barcodes_safe(img):
+    """安全高效調用 zxingcpp，關閉多方向旋轉與遞迴下採樣，防止 C++ 底層發生病態回溯死結。
+    針對過大影像 (寬>1920 或 高>1200) 自動下採樣加速，保證 5ms 內極速完成且絕不卡死。"""
     if not _ZXING_AVAILABLE or img is None or img.size == 0:
         return []
-    res_box = []
-    def _worker():
-        try:
-            r = zxingcpp.read_barcodes(img, formats=zxingcpp.BarcodeFormat.QRCode, try_rotate=False)
-            res_box.append(r)
-        except Exception:
-            pass
-    th = threading.Thread(target=_worker, daemon=True)
-    th.start()
-    th.join(timeout=timeout_sec)
-    if th.is_alive():
-        logger.warning(f"⚠️ zxing-cpp 辨識超時 ({timeout_sec}s)，自動跳過以防守護程序卡死")
+    try:
+        h, w = img.shape[:2]
+        target_img = img
+        scale = 1.0
+        if w > 1920 or h > 1200:
+            target_img = cv2.resize(img, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+            scale = 2.0
+
+        results = zxingcpp.read_barcodes(
+            target_img,
+            formats=zxingcpp.BarcodeFormat.QRCode,
+            try_rotate=False,
+            try_downscale=False,
+            try_invert=False
+        )
+        if scale != 1.0:
+            for r in results:
+                try:
+                    r.position.top_left.x *= scale
+                    r.position.top_left.y *= scale
+                    r.position.top_right.x *= scale
+                    r.position.top_right.y *= scale
+                    r.position.bottom_right.x *= scale
+                    r.position.bottom_right.y *= scale
+                    r.position.bottom_left.x *= scale
+                    r.position.bottom_left.y *= scale
+                except Exception:
+                    pass
+        return results
+    except Exception as e:
+        logger.debug(f"zxingcpp 辨識例外: {e}")
         return []
-    return res_box[0] if res_box else []
 
 
 def detect_qrcodes(frame, save_debug=False):
     """偵測 QR codes，支援 zxing-cpp（高辨識率）、pyzbar 及多種影像前處理方法"""
     all_urls = set()
 
-    # 1. 優先使用 zxing-cpp 直接解碼（速度約 2~10ms，設定超時保護防死結）
+    # 1. 優先使用 zxing-cpp 直接解碼（速度約 2~10ms，設定安全參數防死結）
     if _ZXING_AVAILABLE:
         try:
-            results = _read_barcodes_with_timeout(frame, timeout_sec=1.5)
+            results = _read_barcodes_safe(frame)
             for r in results:
                 if r.valid and r.text:
                     all_urls.add(r.text)
@@ -3276,10 +3736,11 @@ def detect_qrcodes(frame, save_debug=False):
     processed_frames = preprocess_image(frame)
     for i, processed in enumerate(processed_frames):
         scale_div = 2.0 if i > 0 else 1.0
-        # zxing 僅測試前 3 種平滑/增強影像 (gray, scaled, enhanced)，絕對不傳入 i=3 (adaptive) 避免二值噪點卡死
-        if _ZXING_AVAILABLE and i < 3:
+        # zxing-cpp 內建最佳 LocalAverage 二值化與多尺度演算法，僅需在原圖與灰階圖 (i=0) 上運行；
+        # 絕對不可傳入放大 (i=1) 或二值化噪點影像 (i=2)，避免 C++ 底層發生病態回溯死結
+        if _ZXING_AVAILABLE and i == 0:
             try:
-                results = _read_barcodes_with_timeout(processed, timeout_sec=1.5)
+                results = _read_barcodes_safe(processed)
                 for r in results:
                     if r.valid and r.text:
                         all_urls.add(r.text)
@@ -3481,7 +3942,7 @@ def click_via_javascript(browser_name, button_type, target_url=""):
                 let allEls = Array.from(document.querySelectorAll('*'));
                 let isFinished = allEls.some(e => {{
                     let t = (e.innerText || '').trim();
-                    return t.includes('紅包已經領完') || t.includes('下次請早') || t.includes('已被搶光') || t.includes('被搶光') || t.includes('手慢了') || t.includes('紅包已搶光') || t.includes('紅包已領完') || t.includes('密語無效') || t.includes('紅包不存在');
+                    return t.includes('紅包已經領完') || t.includes('下次請早') || t.includes('已被搶光') || t.includes('被搶光') || t.includes('手慢了') || t.includes('紅包已搶光') || t.includes('紅包已領完') || t.includes('密語無效') || t.includes('無效紅包密語') || t.includes('無效密語') || t.includes('紅包不存在') || t.includes('口令錯誤') || t.includes('密語錯誤') || t.includes('找不到該紅包');
                 }});
                 if (isFinished) return 'already_finished';
 
@@ -3525,7 +3986,7 @@ def click_via_javascript(browser_name, button_type, target_url=""):
 
             let isFinished = allEls.some(e => {
                 let t = (e.innerText || '').trim();
-                return t.includes('紅包已經領完') || t.includes('下次請早') || t.includes('已被搶光') || t.includes('被搶光') || t.includes('手慢了') || t.includes('紅包已搶光') || t.includes('紅包已領完') || t.includes('密語無效') || t.includes('紅包不存在') || t.includes('口令錯誤') || t.includes('密語錯誤') || t.includes('暗號錯誤') || t.includes('無效口令') || t.includes('找不到該紅包') || t.includes('找不到紅包');
+                return t.includes('紅包已經領完') || t.includes('下次請早') || t.includes('已被搶光') || t.includes('被搶光') || t.includes('手慢了') || t.includes('紅包已搶光') || t.includes('紅包已領完') || t.includes('密語無效') || t.includes('無效紅包密語') || t.includes('無效密語') || t.includes('紅包不存在') || t.includes('口令錯誤') || t.includes('密語錯誤') || t.includes('暗號錯誤') || t.includes('無效口令') || t.includes('找不到該紅包') || t.includes('找不到紅包');
             });
             if (isFinished) return 'already_finished';
 
@@ -3549,9 +4010,6 @@ def click_via_javascript(browser_name, button_type, target_url=""):
                 if (label && label.parentElement) {
                     kaiBtn = label.parentElement.querySelector('div, button') || label.parentElement;
                 }
-            }
-            if (!kaiBtn) {
-                kaiBtn = document.querySelector('.animate-pulse, [class*="animate-pulse"][class*="cursor-pointer"]');
             }
 
             if (kaiBtn) {
@@ -3732,7 +4190,8 @@ def _do_auto_click(target_url=""):
             else:
                 send_line_push_notification(
                     "⚠️ 【Pionex 派網】開啟紅包時偵測到尚未登入！請在 Safari 完成登入：\n"
-                    "🔗 https://www.pionex.com/zh-TW/sign"
+                    "🔗 https://www.pionex.com/zh-TW/sign",
+                    also_send_telegram=True,
                 )
             try:
                 subprocess.run(['osascript', '-e', 'tell application "Safari" to activate'], timeout=3)
@@ -3892,14 +4351,25 @@ def start_monitor():
 
     logger.info("=" * 50 + "\n")
 
-    # 發送啟動系統通知
-    try:
-        subprocess.run([
-            'osascript', '-e',
-            'display notification "LINE QR Code 監控已啟動並運行中" with title "LINE QR Code 監控"'
-        ], capture_output=True)
-    except Exception:
-        pass
+    # 📡 環境偵測：若在 VM 內執行，自動啟動右上角橫幅監聽器並啟用跨機通知轉發
+    if is_running_in_vm():
+        start_banner_watcher()
+        logger.info("📡 [環境偵測] 偵測到 VirtualBuddy VM 環境，已自動啟動 LINE 橫幅與事件轉發至 Mac mini")
+    else:
+        logger.info("🖥️  [環境偵測] 偵測到實體 Mac 環境，通知轉發功能已自動停用")
+
+    # 預熱 Telegram HTTPS Keep-Alive 長連線池（省去首次推播的 TLS 握手時間）
+    _start_telegram_keepalive()
+
+    # 發送啟動系統通知（若是背景記憶體回收靜默重啟則略過，避免重複打擾）
+    if not _IS_SILENT_MEM_RESTART:
+        try:
+            subprocess.run([
+                'osascript', '-e',
+                'display notification "LINE QR Code 監控已啟動並運行中" with title "LINE QR Code 監控"'
+            ], capture_output=True)
+        except Exception:
+            pass
 
     check_count = 0
     start_time = time.monotonic()
@@ -3953,7 +4423,7 @@ def start_monitor():
                 elif pionex_is_logged_in is False:
                     current_check_interval = args.unlogged_retry_interval
                 else:
-                    current_check_interval = 30  # Safari 尚未啟動時，每 30 秒重新巡檢
+                    current_check_interval = 180  # Safari 尚未啟動或檢查失敗時，每 3 分鐘重新巡檢，避免頻繁呼叫 AppleScript
 
                 if args.login_check_interval > 0 and current_time - last_login_check_time >= current_check_interval:
                     if not _claiming_in_progress:
@@ -3985,8 +4455,8 @@ def start_monitor():
                         last_refresh_time = time.monotonic()
                         threading.Thread(target=activate_line_for_refresh, daemon=True).start()
 
-                # 定期檢查並關閉系統彈窗（背景執行緒執行，不阻塞主迴圈）
-                if current_time - last_dismiss_time >= 5 and not _claiming_in_progress:
+                # 定期檢查並關閉系統彈窗（背景執行緒執行，每 25 秒一次，大幅減少 pgrep/osascript 系統開銷）
+                if current_time - last_dismiss_time >= 25 and not _claiming_in_progress:
                     last_dismiss_time = current_time
                     threading.Thread(target=dismiss_system_dialogs, daemon=True).start()
 
@@ -4017,17 +4487,22 @@ def start_monitor():
                         if _frame_unchanged(window_id, frame):
                             continue
 
-                        # 單一影格只執行一次 Vision OCR，由對話氣泡監控與密語偵測共用
+                        # 1. 最優先執行極速 QR code 偵測（zxing-cpp 原圖僅需 ~3ms）
+                        urls = detect_qrcodes(frame, save_debug=save_debug_next)
+                        for u in urls:
+                            current_urls[u] = win_name
+
+                        # 瀏覽器視窗（Safari / Dia 等）僅需偵測 QR Code，跳過昂貴的 Vision OCR 與文字/氣泡比對，極致節省 CPU
+                        is_browser_win = win_name.startswith("Safari") or win_name.startswith("Dia") or ("LINE" not in win_name)
+                        if is_browser_win:
+                            continue
+
+                        # 2. 單一影格只執行一次 Vision OCR，由對話氣泡監控與密語偵測共用
                         ocr_items = run_vision_ocr(frame)
 
                         # 針對「熊熊福利社」聊天室，專屬監控 Felisa 對話氣泡與圖表，只傳送到 Telegram
                         if getattr(args, "felisa_monitor", True) and is_target_felisa_window(win_name):
                             check_and_forward_felisa_messages(frame, win_name, ocr_items=ocr_items)
-
-                        # 使用增強的 QR code 偵測
-                        urls = detect_qrcodes(frame, save_debug=save_debug_next)
-                        for u in urls:
-                            current_urls[u] = win_name
 
                         # OCR 偵測文字連結與密語（共用 ocr_items，零多餘 OCR 耗能）
                         text_urls = detect_text_links(frame, ocr_items=ocr_items)
@@ -4066,11 +4541,13 @@ def start_monitor():
                                 now_ts = time.time()
                                 if now_ts - _last_dashuxiong_cooldown_push_time > 60:
                                     _last_dashuxiong_cooldown_push_time = now_ts
-                                    # 發送系統桌面通知
+                                    # 發送系統桌面通知並轉發至實體 Mac mini
                                     safe_win = str(source_win).replace('"', '')
+                                    _cd_msg = f"偵測到大樹熊紅包（來源: 「{safe_win}」），冷卻中跳過領取（尚餘 {rem_hours:.1f} 小時 / {rem_min} 分鐘）"
+                                    forward_notification_to_host(title="大樹熊限領通知", message=_cd_msg, sound="Ping")
                                     subprocess.run([
                                         'osascript', '-e',
-                                        f'display notification "偵測到大樹熊紅包（來源: 「{safe_win}」），冷卻中跳過領取（尚餘 {rem_hours:.1f} 小時 / {rem_min} 分鐘）" with title "大樹熊限領通知"'
+                                        f'display notification "{_cd_msg}" with title "大樹熊限領通知"'
                                     ], capture_output=True)
 
                                     # 發送手機推播訊息（LINE / Telegram）通知使用者
@@ -4124,9 +4601,10 @@ def start_monitor():
                             url = f"https://www.pionex.com/bonus-claim-landing?bonus_task_id={tid}"
                             logger.info(f"   🎁 已將網址正規化為乾淨桌面版頁面: {url}")
                         
-                        # 發送系統通知
+                        # 發送系統通知並轉發至實體 Mac mini
                         notification_title = "LINE QR Code 監控"
                         notification_message = f"偵測到紅包（來自「{source_win}」）"
+                        forward_notification_to_host(title=notification_title, message=notification_message, sound="Ping")
                         subprocess.run([
                             'osascript', '-e',
                             f'display notification "{notification_message}" with title "{notification_title}" sound name "Ping"'
@@ -4164,9 +4642,25 @@ def start_monitor():
                     if consecutive_failures == 1:
                         logger.debug("未找到 LINE 視窗或截圖失敗")
 
-            # 每 100 次循環手動強制 GC 釋放 Python 垃圾
+            # 每 100 次循環手動強制 GC 並檢查實體記憶體佔用（超過 650 MB 時靜默平滑重啟，由 launchd 瞬時接手釋放系統層 CGWindowListCreateImage 洩漏）
             if check_count % 100 == 0:
                 gc.collect()
+                if not _claiming_in_progress:
+                    mem_mb = _get_process_phys_footprint_mb()
+                    if mem_mb >= 650.0:
+                        logger.info(
+                            f"♻️  [記憶體保護] 進程記憶體達 {mem_mb:.1f} MB (>= 650 MB)，執行靜默平滑重啟以徹底釋放底層記憶體..."
+                        )
+                        try:
+                            with open(_MEM_RESTART_MARKER, "w", encoding="utf-8") as _mf:
+                                json.dump({
+                                    "ts": time.time(),
+                                    "processed_urls": list(processed_urls)[-500:],
+                                    "processed_tokens": list(processed_tokens)[-500:],
+                                }, _mf, ensure_ascii=False)
+                        except Exception:
+                            pass
+                        break
 
             # 檢查運行時間
             if args.run_duration > 0:

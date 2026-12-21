@@ -6,6 +6,7 @@ PLIST="$HOME/Library/LaunchAgents/com.sean.qrcode-monitor.plist"
 # 1. 溫和關閉正在執行的 Python 監控進程，避免 AppleScript 中斷警告
 pkill -f "AutoLINE_scan_qrcode.command" 2>/dev/null
 
-# 2. 卸載 launchd 服務
+# 2. 卸載 launchd 服務並移除設定檔（避免下次開機自動重啟）
 launchctl unload "$PLIST" 2>/dev/null
-echo "🛑 監控已停止"
+rm -f "$PLIST" 2>/dev/null
+echo "🛑 監控已停止並已取消開機自動啟動"

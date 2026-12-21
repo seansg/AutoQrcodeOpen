@@ -83,24 +83,24 @@
 - 比對規則（容忍 OCR 錯字）：
   - 文字含 `pionex` 的常見誤判變體（`10nex`、`plonex`、`pioncx`）且含 `link.pionex` 或 `.com/`
   - 或文字含 `redpackettoken=`
-- 命中後由 `extract_pionex_url` 以 regex 抽出 `redPacketToken`（及可選 `referral`），**重組**為標準 URL：
-  `https://link.pionex.com/?url=...&page=RedPacket&redPacketToken=<token>[&referral=<ref>]`
+- 命中後由 `extract_pionex_url` 以 regex 抽出 `redPacketToken`（及可選 `referral`），並直接正規化為桌面網頁直連 URL：
+  `https://www.pionex.com/zh-TW/balance/red-packet?redPacketToken=<token>&webPacket=true`（跳過 `link.pionex.com` 轉址延遲與跨域 `SecurityError`）
+- 若同畫面已由 `detect_qrcodes` 抓到 QR code，會傳入 `skip_card_ocr=True` 略過耗時的 3 倍放大局部紅包卡 OCR。
 - Vision 載入失敗時此功能靜默停用（僅啟動時 warning）。
 
 ### 3.4 URL 過濾與去重
 
 - 每輪彙整所有視窗的 QR + OCR URL，與 `processed_urls`（歷史已處理集合）做差集取新 URL。
 - **以 `redPacketToken` 為去重主鍵**（`processed_tokens`）：同一紅包因參數順序不同產生的不同 URL 只處理一次。
-- 網域修正：`pionexapp.com` → `pionex.com`（前者是 app deep link，桌面瀏覽器開啟會黑畫面）。
+- 網域與路徑正規化：所有含 `redPacketToken` 的連結統一轉換為 `https://www.pionex.com/zh-TW/balance/red-packet?redPacketToken=<token>&webPacket=true`。
 - 過濾條件：URL 需同時含 `pionex` 與 `redpackettoken`（不分大小寫），否則記錄後跳過。
-- 去重集合僅存在記憶體中，**程序重啟後清空**（同一紅包重啟後可能重開，實際由 Pionex 端擋重複領取）。
+- 去重集合同時持久化於 `logs/claimed_red_packets.json`，避免重啟後重複領取同一紅包。
 
 ### 3.5 開啟瀏覽器
 
 - 偵測到新紅包 URL 後：
-  1. 發送 macOS 系統通知。
-  2. **優先以 `open -a Safari <url>` 開啟**；Safari 失敗（CalledProcessError / FileNotFoundError）則 fallback `webbrowser.open()`（系統預設瀏覽器）。
-  3. 開啟成功後，啟動 daemon 背景執行緒執行自動點擊，不阻塞監控迴圈。
+  1. **立即以 `open -a Safari <url>` 開啟**；Safari 失敗（CalledProcessError / FileNotFoundError）則 fallback `webbrowser.open()`（系統預設瀏覽器）。
+  2. 開啟成功後，立即啟動 daemon 背景執行緒執行自動點擊，並以 `subprocess.Popen` 非阻塞發送 macOS 系統通知（不阻塞監控與點擊迴圈）。
 
 ### 3.6 自動點擊紅包按鈕（`auto_click_pionex_buttons` / `_do_auto_click`）
 
@@ -108,20 +108,19 @@
 
 **前置**
 - 設定 `_claiming_in_progress = True`（暫停 LINE 刷新，見 3.7），記錄開始時間。
-- 等待頁面載入 `AUTOCLICK_PAGE_LOAD_WAIT`（2.0s）。
-- 需要 `templates/btn_claim.png`、`templates/btn_open.png` 模板圖，缺失則跳過。
+- 初始等待縮短為 `0.2s` 即立刻開始輪詢 DOM，無需死等 `2.0s`。
+- 需要 `templates/btn_claim.png`、`templates/btn_open.png` 模板圖作為視覺 fallback。
 
 **步驟一：點擊「立即領取紅包」**
-- 最多重試 `AUTOCLICK_MAX_RETRIES`（15）次，間隔 `AUTOCLICK_RETRY_INTERVAL`（0.3s）。
+- 最多重試 `AUTOCLICK_MAX_RETRIES`（15）次，快速輪詢間隔 `0.15s`。
 - 每次重試順序：
   1. **JS 點擊**（見 3.6.3）——頁面 DOM 就緒即成功，不受載入中黑畫面影響
   2. JS 找不到按鈕時做多尺度模板比對（見 3.6.2）——**先裁掉視窗頂部 110 邏輯點的工具列區域**避免誤判，命中後以 CGEvent 實體點擊（見 3.6.4）
 - 15 次都失敗 → 記錄警告並中止本次領取。
 
 **步驟二：點擊「開」**
-- 等待 `AUTOCLICK_AFTER_CLAIM_WAIT`（0.5s）讓彈窗出現。
-- 每 `AUTOCLICK_RETRY_INTERVAL` 重試 JS 點擊，最多 `AUTOCLICK_MAX_RETRIES` 次（等彈窗 DOM 出現）。
-- 全部失敗才用 CGEvent 點擊視窗幾何中心（水平 50%、垂直 59%；v2.6 殘留的 Dia sidebar 17% 偏移已移除，Safari 下會點偏右約 116px）。
+- 等待 `0.15s` 讓彈窗出現，隨後每 `0.15s` 重試 JS 點擊，最多 `AUTOCLICK_MAX_RETRIES` 次（等彈窗 DOM 出現）。
+- 全部失敗才用 CGEvent 點擊視窗幾何中心（水平 50%、垂直 59%）。
 
 #### 3.6.1 瀏覽器視窗選擇（`get_browser_window_screenshot`）
 
@@ -155,11 +154,11 @@
 
 解決 LINE 在背景時訊息不更新的問題：
 
-- 每 `--refresh-interval`（預設 10s）將 LINE activate 到前台，並以 CGEvent 模擬滑鼠微移（+1px 再移回）強制刷新。
+- 每 `--refresh-interval`（預設 5s）將 LINE activate 到前台，並以 CGEvent 依序讓滑鼠閃過所有開啟的 LINE 聊天視窗再移回原位，強制所有視窗重繪刷新。
 - **抑制條件**（避免干擾使用者與領取流程）：
-  - 系統閒置時間（`ioreg` HIDIdleTime）≤ `IDLE_THRESHOLD`（10s）→ 使用者正在操作，跳過
+  - 系統閒置時間（`ioreg` HIDIdleTime）< `IDLE_THRESHOLD`（3s）→ 使用者正在操作，跳過
   - `_claiming_in_progress` 為 True → 正在領取，跳過
-  - 距上次領取開始 < 30s → 跳過
+  - 距上次領取開始 < 5s → 跳過
 
 ### 3.8 系統對話框自動關閉（`dismiss_system_dialogs`）
 
@@ -211,7 +210,7 @@
 | `AUTOCLICK_RETRY_INTERVAL` | 0.3s | 找不到按鈕的重試間隔 |
 | `AUTOCLICK_MAX_RETRIES` | 15 | 每個按鈕最大重試次數 |
 | `MONITOR_RESTART_INTERVAL` | 3600s | 自我重啟週期 |
-| `IDLE_THRESHOLD` | 10s | 系統閒置超過此秒數才刷新 LINE |
+| `IDLE_THRESHOLD` | 3s | 系統閒置超過此秒數才刷新 LINE |
 | `DAILY_LOGIN_CHECK_INTERVAL` | 86400s | 每日登入狀態巡檢間隔（24小時） |
 | `UNLOGGED_RETRY_INTERVAL` | 60s | 未登入狀態時持續提醒與截取間隔（1分鐘） |
 
@@ -222,7 +221,8 @@
 | `--clean-logs` | 啟用 | 啟動時清舊日誌 |
 | `--keep-logs N` | 5 | 保留最近 N 個日誌 |
 | `--run-duration N` | 0 | 執行 N 秒後結束（0 = 自動重啟模式） |
-| `--refresh-interval N` | 10 | 每 N 秒激活 LINE 刷新（0 = 停用） |
+| `--refresh-interval N` | 5 | 每 N 秒激活 LINE 刷新（0 = 停用） |
+| `--idle-threshold N` | 3 | 系統閒置超過 N 秒才刷新 LINE |
 | `--login-check-interval N` | 86400 | 每 N 秒檢查一次 Safari Pionex 登入狀態（0 = 停用） |
 | `--unlogged-retry-interval N` | 300 | 未登入時重複提醒的間隔秒數（預設: 300 = 5分鐘） |
 | `--line-token TOKEN` | .env | LINE Messaging API Channel Access Token |
@@ -237,7 +237,7 @@
 | 檔案 | 用途 |
 |------|------|
 | `com.sean.qrcode-monitor.plist` | launchd LaunchAgent（RunAtLoad + KeepAlive，Interactive，設定 `DYLD_LIBRARY_PATH` 指向 zbar） |
-| `start` | 複製 plist 到 `~/Library/LaunchAgents/` 並 `launchctl load` |
+| `start` | 自動同步目錄至 `~/AutoQrcodeOpen`、停用 LINE App Nap (`NSAppSleepDisabled`)、展延螢幕錄製提示、複製 plist 到 `~/Library/LaunchAgents/` 並 `launchctl load` |
 | `stop` | `launchctl unload` |
 | `check_status.sh` / `view_logs.sh` | 狀態檢查 / 日誌查看 |
 | `templates/btn_claim.png`、`templates/btn_open.png` | 按鈕模板圖（3840px 寬螢幕下截取） |
@@ -248,17 +248,17 @@
 - **輔助使用**：python3 需加入「輔助使用」（CGEvent 滑鼠事件、System Events）
 - **Safari**：需啟用「允許來自 Apple Events 的 JavaScript」（開發選單）才能走 JS 點擊路徑，否則自動 fallback 到實體點擊
 
-Python 路徑固定為 `/Users/sean/.asdf/installs/python/3.11.0/bin/python3`（shebang 與 plist 皆寫死）。
+`./start` 會自動偵測可用的 `python3`（優先 `/Users/sean/.asdf/installs/python/3.11.0/bin/python3` 或 `/opt/homebrew/opt/python@3.11/bin/python3.11`）並動態寫入 `com.sean.qrcode-monitor.plist`。
 
 ---
 
 ## 6. 已知限制與注意事項
 
-1. **LINE 不會繪製「完全不可見」的視窗**：聊天視窗在其他桌面（Space）或被完全遮住時，LINE 停止重繪，截圖只能拿到凍結的舊畫面，新訊息中的 QR code 偵測不到。**收紅包的聊天視窗必須放在 active 桌面上**（可被部分遮擋）。每 10 秒的「激活 LINE」刷新可緩解被遮蔽的情況，但救不了其他 Space 上的視窗。headless（無螢幕）運行時所有視窗塌縮回虛擬顯示器，此問題反而緩解。
+1. **LINE 不會繪製「完全不可見」的視窗**：聊天視窗在其他桌面（Space）或被完全遮住時，LINE 停止重繪，截圖只能拿到凍結的舊畫面，新訊息中的 QR code 偵測不到。**收紅包的聊天視窗必須放在 active 桌面上**（可被部分遮擋）。每 5 秒的「激活 LINE 並掃過所有開啟的 LINE 聊天視窗」加上 `NSAppSleepDisabled` 可確保即時刷新，但仍不可最小化視窗。
 2. **CGEvent 點擊需要實體/遠端桌面環境**：螢幕鎖定時 JS 點擊仍可運作（Safari 需前述設定），但 CGEvent fallback 會失效。
 3. **「開」按鈕 fallback 採固定比例定位**（寬 50%、高 59%），Pionex 改版頁面佈局時需要調整；主要路徑（JS 依按鈕文字搜尋）不受佈局影響。
 4. **模板比對對 UI 改版敏感**：按鈕外觀改變需重新截取 `templates/` 模板。
-5. **去重狀態不持久化**：每小時重啟後 `processed_tokens` 清空，同一畫面上仍存在的紅包會被重新開啟（依賴 Pionex 端阻擋重複領取）。
+5. **去重狀態持久化**：已領取的 Token 持久化於 `logs/claimed_red_packets.json`，避免每小時重啟後重複開啟。
 6. **OCR fast 模式有誤判率**：以錯字變體白名單緩解，token regex 仍可能因 OCR 錯字漏抓。
 7. **`debug_screenshots/` 會持續累積**（目前已達數千張），無自動清理機制。
 8. **多顯示器**：Retina 縮放比只取主顯示器，副螢幕上的視窗座標換算可能不準。
@@ -271,16 +271,17 @@ Python 路徑固定為 `/Users/sean/.asdf/installs/python/3.11.0/bin/python3`（
 ```
 每 0.5s 迴圈：
   ├── 每 10s：輸出心跳日誌
-  ├── 每 refresh_interval 且系統閒置 > 10s：激活 LINE 刷新
+  ├── 每 refresh_interval (5s) 且系統閒置 > 3s：激活 LINE 並掃過所有聊天視窗刷新
   ├── 每 5s（非領取中）：自動關閉系統錯誤對話框
   ├── 截取所有 LINE 視窗
-  │     ├── 每個視窗：QR 解碼 + OCR 連結偵測
-  │     └── 彙整 URL → token 去重 → 過濾非 Pionex 紅包
-  └── 對每個新紅包 URL：
-        ├── 系統通知
-        ├── Safari 開啟（fallback 系統預設瀏覽器）
-        └── 背景執行緒自動點擊：
-              等 2.0s → [JS 點「立即領取」；失敗才模板比對(裁掉工具列)+CGEvent × ≤15 次]
-                → 等 0.5s → [JS 點「開」× ≤15 次]
-                → 全失敗才 CGEvent 點視窗中心(50%, 59%) → 完成
+  │     ├── 每個視窗：先跑極速 QR 解碼 (~3ms) → 再跑 OCR 連結偵測 (若已有 QR 則跳過 3x 局部卡 OCR)
+  │     └── 彙整 URL → 正規化為 webPacket 直連網址 → token 去重
+  ├── 對每個新紅包 URL：
+  │     ├── 立即以 Safari 開啟直連網址
+  │     ├── 背景非阻塞發送系統通知
+  │     └── 背景執行緒自動點擊：
+  │           等 0.2s → [每 0.15s JS 點「立即領取」；失敗才模板比對+CGEvent × ≤15 次]
+  │             → 等 0.15s → [每 0.15s JS 點「開」× ≤15 次]
+  │             → 全失敗才 CGEvent 點視窗中心(50%, 59%) → 完成
+  └── 檢查「🐻熊熊福利社—交流群」Felisa 新訊息/非紅包圖片 → 單行格式轉傳 Telegram
 ```
