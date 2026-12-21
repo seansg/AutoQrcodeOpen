@@ -24,6 +24,11 @@ import urllib.parse
 from contextlib import nullcontext
 
 try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+try:
     import objc
     import Quartz
     import Foundation
@@ -45,6 +50,16 @@ SHARED_HOST_DIR = "/Users/virtual/Desktop/VirtualBuddyShared/VirtualBuddyHostSha
 # 快取 VM 判斷結果，避免重複執行 sysctl
 _IS_VM_CACHED = None
 _LAST_PERM_WARN_TIME = 0.0
+
+# 共享佇列寫入鎖、目錄驗證與 VirtioFS FD/vnode 有界輪轉設定
+_queue_write_lock = threading.Lock()
+_queue_dir_verified = False
+_queue_slot_index = 0
+_QUEUE_RING_SLOTS = 16
+_recent_forwarded_notifs = {}  # (title, subtitle, message) -> monotonic timestamp
+_QUEUE_DEDUP_TTL = 8.0
+_BANNER_HASH_TTL = 60.0
+_F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
 
 
 def _load_env_fallback():
@@ -160,22 +175,82 @@ def _warn_permission_throttled(err: Exception):
 
 
 def check_queue_access() -> bool:
-    """啟動時檢查共享佇列目錄是否可讀寫"""
+    """啟動時檢查共享佇列目錄是否可讀寫，並清理遺留的過期暫存檔"""
+    global _queue_dir_verified
     if not is_running_in_vm():
         return False
     try:
         if not os.path.exists(SHARED_HOST_DIR):
             os.makedirs(SHARED_HOST_DIR, exist_ok=True)
-        # 測試讀取目錄權限（不寫入實際通知檔，避免誤觸發宿主机通知）
-        os.listdir(SHARED_HOST_DIR)
+        # 測試讀取目錄權限（不寫入實際通知檔，避免誤觸發宿主機通知）
+        entries = os.listdir(SHARED_HOST_DIR)
+        now = time.time()
+        for name in entries:
+            if name.startswith(".tmp_") and name.endswith(".json"):
+                tmp_full = os.path.join(SHARED_HOST_DIR, name)
+                try:
+                    if now - os.path.getmtime(tmp_full) > 60:
+                        os.remove(tmp_full)
+                except OSError:
+                    pass
+        _queue_dir_verified = True
         return True
     except Exception as e:
         _warn_permission_throttled(e)
         return False
 
 
+def _select_queue_final_path() -> str:
+    """從固定 16 槽位輪轉檔名 (notif_00.json..notif_15.json) 選取空槽位，
+    避免 VirtioFS 持續累積大量一次性檔名之 vnode / FD；若 16 槽位皆佔滿則回退唯一檔名絕不覆蓋遺失。"""
+    global _queue_slot_index
+    for _ in range(_QUEUE_RING_SLOTS):
+        slot = _queue_slot_index
+        _queue_slot_index = (_queue_slot_index + 1) % _QUEUE_RING_SLOTS
+        candidate = os.path.join(SHARED_HOST_DIR, f"notif_{slot:02d}.json")
+        if not os.path.exists(candidate):
+            return candidate
+    unique_id = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+    return os.path.join(SHARED_HOST_DIR, f"notif_{unique_id}.json")
+
+
+def _write_bytes_nocache(path: str, raw_bytes: bytes) -> None:
+    """使用 os.open + F_NOCACHE + try/finally os.close 進行乾淨單次寫入，避免 VirtioFS UBC 快取與 FD 洩漏"""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(path, flags, 0o644)
+    try:
+        if fcntl is not None:
+            try:
+                fcntl.fcntl(fd, _F_NOCACHE, 1)
+            except OSError:
+                pass
+        view = memoryview(raw_bytes)
+        written = 0
+        total = len(raw_bytes)
+        while written < total:
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write to queue temp file")
+            written += n
+    finally:
+        os.close(fd)
+
+
 def forward_notification_to_host(title: str, message: str, subtitle: str = "", sound: str = "Glass") -> bool:
     """將通知推送到實體 Mac mini 共享佇列，並同步非同步推播至 REMOTE_NOTIFY_URLS（如 MBP）。"""
+    global _queue_dir_verified
+    dedup_key = (str(title), str(subtitle), str(message))
+    now_mono = time.monotonic()
+
+    # 短時間內完全相同的通知去重，避免瞬間重複寫入 VirtioFS 與重複推播
+    with _queue_write_lock:
+        expired_keys = [k for k, ts in _recent_forwarded_notifs.items() if now_mono - ts > _QUEUE_DEDUP_TTL]
+        for k in expired_keys:
+            _recent_forwarded_notifs.pop(k, None)
+        if dedup_key in _recent_forwarded_notifs:
+            return False
+        _recent_forwarded_notifs[dedup_key] = now_mono
+
     payload = {
         "title": title,
         "subtitle": subtitle,
@@ -197,32 +272,37 @@ def forward_notification_to_host(title: str, message: str, subtitle: str = "", s
     if not is_running_in_vm():
         return bool(remote_urls)
 
-    try:
-        if not os.path.exists(SHARED_HOST_DIR):
-            os.makedirs(SHARED_HOST_DIR, exist_ok=True)
-    except Exception as e:
-        _warn_permission_throttled(e)
-        return bool(remote_urls)
+    raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    tmp_path = os.path.join(SHARED_HOST_DIR, ".tmp_write.json")
 
-    # 原子化寫入 (先寫入 .tmp 再 rename)，避免 host 端讀取到未寫完的檔案
-    unique_id = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
-    tmp_path = os.path.join(SHARED_HOST_DIR, f".tmp_{unique_id}.json")
-    final_path = os.path.join(SHARED_HOST_DIR, f"notif_{unique_id}.json")
+    with _queue_write_lock:
+        for attempt in range(2):
+            try:
+                if not _queue_dir_verified:
+                    if not os.path.exists(SHARED_HOST_DIR):
+                        os.makedirs(SHARED_HOST_DIR, exist_ok=True)
+                    _queue_dir_verified = True
 
-    try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
-        os.rename(tmp_path, final_path)
-        logger.info(f"📤 [通知轉發 -> Mac mini] {title} {f'({subtitle})' if subtitle else ''}: {message}")
-        return True
-    except Exception as e:
-        _warn_permission_throttled(e)
-        try:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-        except Exception:
-            pass
-        return bool(remote_urls)
+                final_path = _select_queue_final_path()
+                _write_bytes_nocache(tmp_path, raw_bytes)
+                os.rename(tmp_path, final_path)
+                logger.info(f"📤 [通知轉發 -> Mac mini] {title} {f'({subtitle})' if subtitle else ''}: {message}")
+                return True
+            except FileNotFoundError as e:
+                _queue_dir_verified = False
+                if attempt == 0:
+                    continue
+                _warn_permission_throttled(e)
+            except Exception as e:
+                _warn_permission_throttled(e)
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
+                break
+
+    return bool(remote_urls)
 
 
 # ────────────────────────────────────────────────────────────
@@ -233,7 +313,7 @@ _banner_watcher_started = False
 _last_processed_hashes = {}  # text_hash -> timestamp
 
 
-def _clean_recent_hashes(ttl=20.0):
+def _clean_recent_hashes(ttl=_BANNER_HASH_TTL):
     """清理已過期的去重快取"""
     now = time.monotonic()
     expired = [k for k, v in _last_processed_hashes.items() if now - v > ttl]
@@ -241,10 +321,10 @@ def _clean_recent_hashes(ttl=20.0):
         _last_processed_hashes.pop(k, None)
 
 
-def _find_notification_center_wid():
-    """尋找 macOS 通知中心全螢幕覆蓋層視窗 ID（支援中英文系統）"""
+def _find_notification_center_wid(window_list=None):
+    """尋找 macOS 通知中心全螢幕覆蓋層視窗 ID（支援中英文系統；優先重用外部傳入之視窗清單）"""
     try:
-        ws = Quartz.CGWindowListCopyWindowInfo(
+        ws = window_list if window_list is not None else Quartz.CGWindowListCopyWindowInfo(
             Quartz.kCGWindowListOptionOnScreenOnly,
             Quartz.kCGNullWindowID,
         )
@@ -260,11 +340,11 @@ def _find_notification_center_wid():
     return None
 
 
-def _find_line_floating_notifs():
+def _find_line_floating_notifs(window_list=None):
     """備援：檢查 LINE 是否有自行繪製的浮動通知小視窗 (排除 layer>=1000 或高<65 的滑鼠懸停 Tooltip)"""
     found = []
     try:
-        ws = Quartz.CGWindowListCopyWindowInfo(
+        ws = window_list if window_list is not None else Quartz.CGWindowListCopyWindowInfo(
             Quartz.kCGWindowListOptionOnScreenOnly,
             Quartz.kCGNullWindowID,
         )
@@ -281,15 +361,18 @@ def _find_line_floating_notifs():
     return found
 
 
-def _capture_window_bgra(wid, rect=None):
-    """擷取指定視窗 ID 的 BGRA 影像（保留 Alpha 通道以精準分離卡片與透明背景）"""
+def _capture_window_bgra(wid, rect=None, nominal_resolution=False):
+    """擷取指定視窗 ID 的 BGRA 影像（保留 Alpha 通道；nominal_resolution=True 以 1x 探測省下 75% 像素讀取）"""
     try:
         capture_rect = rect if rect is not None else Quartz.CGRectNull
+        img_opt = Quartz.kCGWindowImageDefault
+        if nominal_resolution:
+            img_opt |= Quartz.kCGWindowImageNominalResolution
         img_ref = Quartz.CGWindowListCreateImage(
             capture_rect,
             Quartz.kCGWindowListOptionIncludingWindow,
             wid,
-            Quartz.kCGWindowImageDefault,
+            img_opt,
         )
         if not img_ref:
             return None
@@ -313,23 +396,32 @@ def _capture_window_bgra(wid, rect=None):
         return None
 
 
-def _segment_banner_cards(bgra):
-    """利用 Alpha 通道從通知中心覆蓋層切出每一張獨立橫幅卡片（支援多張堆疊通知）"""
+def _segment_banner_cards(bgra, expected_logical_w=None):
+    """利用 Alpha 通道從通知中心覆蓋層切出每一張獨立橫幅卡片（支援 1x 探測與 2x Retina 門檻自適應）"""
     if bgra is None or bgra.shape[2] < 4:
         return []
+    is_nominal = (
+        expected_logical_w is not None
+        and bgra.shape[1] <= int(expected_logical_w * 1.25)
+    )
+    if is_nominal:
+        min_alpha, min_w, min_h, kernel_size = 350, 100, 28, (8, 3)
+    else:
+        min_alpha, min_w, min_h, kernel_size = 1500, 200, 55, (15, 5)
+
     alpha = bgra[:, :, 3]
-    if int(np.sum(alpha > 80)) < 1500:
+    if int(np.sum(alpha > 80)) < min_alpha:
         return []
 
     mask = (alpha > 80).astype(np.uint8) * 255
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 5))
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, kernel_size)
     closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
     cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     cards = []
     for c in cnts:
         x, y, w, h = cv2.boundingRect(c)
-        if w >= 200 and h >= 55:
+        if w >= min_w and h >= min_h:
             cards.append((y, x, w, h, bgra[y:y + h, x:x + w]))
     cards.sort(key=lambda item: item[0])
     return cards
@@ -375,7 +467,10 @@ def _ocr_card_bgra(card_bgra):
         else:
             comp = card_bgra
 
-        ok, pbuf = cv2.imencode(".png", comp)
+        # 優先以無壓縮 BMP 編碼給 Vision OCR，省去 zlib 壓縮 CPU 開銷
+        ok, pbuf = cv2.imencode(".bmp", comp)
+        if not ok:
+            ok, pbuf = cv2.imencode(".png", comp, [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
         if not ok:
             return []
 
@@ -452,12 +547,57 @@ def _process_banner_card(card_bgra, force_is_line=False):
     forward_notification_to_host(title=title, message=message, sound="Glass")
 
 
-def _banner_watcher_loop(check_interval=0.8):
+def _scan_notification_center_once(nc_wid, screen_w, prev_card_sigs):
+    """兩階段掃描通知中心橫幅：
+    1. 先以 1x 名義解析度探測右上角區域（減少 75% 像素讀取），無卡片或簽章未變時立即返回。
+    2. 僅在偵測到全新橫幅時才擷取 2x 原解析度影像並執行 Vision OCR。
+    """
+    if nc_wid is None or screen_w <= 420:
+        return []
+
+    probe_w = 410
+    rect = Quartz.CGRectMake(screen_w - probe_w, 20, probe_w, 460)
+    probe_bgra = _capture_window_bgra(nc_wid, rect=rect, nominal_resolution=True)
+    probe_cards = _segment_banner_cards(probe_bgra, expected_logical_w=probe_w)
+    if not probe_cards:
+        del probe_bgra
+        return []
+
+    probe_sigs = [_card_signature(card) for _, _, _, _, card in probe_cards]
+    has_new = any(not _sig_matches_any(sig, prev_card_sigs) for sig in probe_sigs)
+    if not has_new:
+        del probe_cards, probe_bgra
+        return probe_sigs
+
+    full_bgra = _capture_window_bgra(nc_wid, rect=rect, nominal_resolution=False)
+    if full_bgra is not None:
+        cards = _segment_banner_cards(full_bgra, expected_logical_w=probe_w)
+        if not cards:
+            cards = probe_cards
+        del full_bgra
+    else:
+        cards = probe_cards
+
+    new_sigs = []
+    for _, _, _, _, card in cards:
+        sig = _card_signature(card)
+        new_sigs.append(sig)
+        if not _sig_matches_any(sig, prev_card_sigs):
+            _process_banner_card(card, force_is_line=False)
+
+    del cards, probe_cards, probe_bgra
+    return new_sigs
+
+
+def _banner_watcher_loop(check_interval=2.0, window_list_provider=None):
     """監聽右上角通知中心橫幅的背景執行緒（隔離截取通知中心層，零聊天室誤觸）"""
-    logger.info("👀 [橫幅監聽] 已啟動右上角 LINE 通知橫幅監聽器（通知中心隔離模式）")
+    logger.info(
+        f"👀 [橫幅監聽] 已啟動右上角 LINE 通知橫幅監聽器（通知中心隔離模式，間隔 {check_interval:.1f}s）"
+    )
 
     main_display = Quartz.CGMainDisplayID()
-    nc_wid = _find_notification_center_wid()
+    initial_ws = window_list_provider() if callable(window_list_provider) else None
+    nc_wid = _find_notification_center_wid(window_list=initial_ws)
     prev_card_sigs = []
     loop_count = 0
 
@@ -466,31 +606,24 @@ def _banner_watcher_loop(check_interval=0.8):
             time.sleep(check_interval)
             loop_count += 1
             with _autorelease_pool():
-                _clean_recent_hashes()
+                _clean_recent_hashes(ttl=_BANNER_HASH_TTL)
 
-                # 每 30 秒重新驗證一次通知中心視窗 ID（防止 NotificationCenter 重啟後 wid 改變）
-                if nc_wid is None or loop_count % 35 == 0:
-                    nc_wid = _find_notification_center_wid()
+                ws = window_list_provider() if callable(window_list_provider) else None
+
+                # 每 20 輪（約 40 秒）重新驗證通知中心視窗 ID，防止重啟後 wid 改變
+                if nc_wid is None or loop_count % 20 == 0:
+                    nc_wid = _find_notification_center_wid(window_list=ws)
 
                 current_sigs = []
 
-                # 1. 偵測 macOS 通知中心右側堆疊橫幅（高度 460pt 可容納 3~4 則堆疊通知）
+                # 1. 偵測 macOS 通知中心右側堆疊橫幅（兩階段 1x 探測 -> 新橫幅才 2x OCR）
                 if nc_wid is not None:
                     screen_w = Quartz.CGDisplayPixelsWide(main_display)
-                    if screen_w > 420:
-                        rect = Quartz.CGRectMake(screen_w - 410, 20, 410, 460)
-                        bgra = _capture_window_bgra(nc_wid, rect=rect)
-                        cards = _segment_banner_cards(bgra)
-                        del bgra
-                        for _, _, _, _, card in cards:
-                            sig = _card_signature(card)
-                            current_sigs.append(sig)
-                            if not _sig_matches_any(sig, prev_card_sigs):
-                                _process_banner_card(card, force_is_line=False)
+                    current_sigs.extend(_scan_notification_center_once(nc_wid, screen_w, prev_card_sigs))
 
-                # 2. 備援：偵測 LINE 自行繪製的浮動通知小視窗
-                for lwid in _find_line_floating_notifs():
-                    lbgra = _capture_window_bgra(lwid)
+                # 2. 備援：偵測 LINE 自行繪製的浮動通知小視窗（重用共享視窗清單）
+                for lwid in _find_line_floating_notifs(window_list=ws):
+                    lbgra = _capture_window_bgra(lwid, nominal_resolution=False)
                     if lbgra is not None:
                         sig = _card_signature(lbgra)
                         current_sigs.append(sig)
@@ -508,7 +641,7 @@ def _banner_watcher_loop(check_interval=0.8):
             time.sleep(1.0)
 
 
-def start_banner_watcher():
+def start_banner_watcher(window_list_provider=None, check_interval=2.0):
     """啟動右上角橫幅監聽器（若非在 VM 則直接靜默返回）"""
     global _banner_watcher_started
     if _banner_watcher_started:
@@ -526,5 +659,13 @@ def start_banner_watcher():
         logger.info(f"📡 [遠端通知轉發] 已啟用 HTTP 推送目標: {', '.join(remote_urls)}")
 
     _banner_watcher_started = True
-    t = threading.Thread(target=_banner_watcher_loop, daemon=True, name="BannerWatcherThread")
+    t = threading.Thread(
+        target=_banner_watcher_loop,
+        kwargs={
+            "check_interval": check_interval,
+            "window_list_provider": window_list_provider,
+        },
+        daemon=True,
+        name="BannerWatcherThread",
+    )
     t.start()

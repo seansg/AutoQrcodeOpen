@@ -63,8 +63,16 @@ done
 pkill -f "AutoLINE_scan_qrcode.command" 2>/dev/null
 launchctl unload "$PLIST" 2>/dev/null
 
-# 清空舊的 stderr 以便精準捕捉本次啟動錯誤
+# 清空舊的 stderr 並防止 launchd_stdout.log 無限制膨脹（超過 5 MB 只保留最後 500 行）
 : > "$RUN_DIR/logs/launchd_stderr.log" 2>/dev/null
+STDOUT_LOG="$RUN_DIR/logs/launchd_stdout.log"
+if [ -f "$STDOUT_LOG" ]; then
+    STDOUT_SIZE=$(wc -c < "$STDOUT_LOG" 2>/dev/null | tr -d ' ')
+    if [ "${STDOUT_SIZE:-0}" -gt 5242880 ]; then
+        tail -n 500 "$STDOUT_LOG" > "${STDOUT_LOG}.tmp" 2>/dev/null && mv "${STDOUT_LOG}.tmp" "$STDOUT_LOG" || : > "$STDOUT_LOG"
+        echo "🧹 已裁切過大的 launchd_stdout.log (原本 ${STDOUT_SIZE} bytes)"
+    fi
+fi
 
 # 重啟時重置大樹熊 6 小時限領冷卻狀態
 COOLDOWN_FILE="$RUN_DIR/logs/dashuxiong_cooldown.json"

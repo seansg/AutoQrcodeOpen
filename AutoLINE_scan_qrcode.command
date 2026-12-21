@@ -12,8 +12,10 @@ import urllib.parse
 import webbrowser
 import subprocess
 import logging
+from logging.handlers import RotatingFileHandler
 import argparse
 import glob
+import plistlib
 import tempfile
 import threading
 import gc
@@ -29,11 +31,20 @@ AUTOCLICK_PAGE_LOAD_WAIT   = 2.0   # 開啟瀏覽器後等待頁面載入的秒�
 AUTOCLICK_AFTER_CLAIM_WAIT = 0.5   # 點完「立即領取紅包」後等待「開」按鈕出現的秒數
 AUTOCLICK_RETRY_INTERVAL   = 0.3   # 找不到按鈕時每次重試的間隔秒數
 AUTOCLICK_MAX_RETRIES      = 15    # 每個按鈕最多重試次數
-MONITOR_RESTART_INTERVAL   = 3600  # 自動重啟間隔秒數（預設 3600 = 每小時）
-IDLE_THRESHOLD             = 3     # 系統閒置超過此秒數才刷新 LINE
-DAILY_LOGIN_CHECK_INTERVAL = 3600  # 登入狀態巡檢間隔秒數（預設 3600 = 每 1 小時，避免 14 天過期後空等一整天）
-UNLOGGED_RETRY_INTERVAL    = 60    # 未登入時重複提醒與巡檢間隔秒數（預設 60 = 1 分鐘）
-PIONEX_HEARTBEAT_INTERVAL  = 21600 # Pionex 背景心跳保持間隔秒數（預設 21600 = 每 6 小時）
+MONITOR_RESTART_INTERVAL      = 3600  # 自動重啟間隔秒數（預設 3600 = 每小時）
+IDLE_THRESHOLD                = 10    # 系統閒置超過此秒數才刷新 LINE
+POLL_INTERVAL_ACTIVE          = 0.8   # 畫面有變動時的掃描間隔（秒）
+POLL_INTERVAL_IDLE            = 1.5   # 閒置 15 秒後的掃描間隔（秒）
+POLL_INTERVAL_DEEP_IDLE       = 2.0   # 閒置 120 秒後的掃描間隔（秒）
+POLL_IDLE_AFTER_SECONDS       = 15.0  # 進入一般閒置輪詢的無變動秒數
+POLL_DEEP_IDLE_AFTER_SECONDS  = 120.0 # 進入深度閒置輪詢的無變動秒數
+SAFARI_SCAN_INTERVAL          = 2.0   # Safari 直播視窗 QR 掃描最小間隔（秒）
+STATUS_LOG_INTERVAL           = 60    # 心跳狀態日誌輸出間隔（秒）
+MAX_PIONEX_TABS               = 1     # 領取完成後最多保留的舊 Pionex 紅包分頁數 (0 = 不自動關閉)
+WINDOW_LIST_CACHE_TTL         = 2.5   # 視窗清單快取秒數（與 BannerWatcher 共享，降低 WindowServer 查詢）
+DAILY_LOGIN_CHECK_INTERVAL    = 3600  # 登入狀態巡檢間隔秒數（預設 3600 = 每 1 小時，避免 14 天過期後空等一整天）
+UNLOGGED_RETRY_INTERVAL       = 60    # 未登入時重複提醒與巡檢間隔秒數（預設 60 = 1 分鐘）
+PIONEX_HEARTBEAT_INTERVAL     = 21600 # Pionex 背景心跳保持間隔秒數（預設 21600 = 每 6 小時）
 # ────────────────────────────────────────────
 
 # 修正 zbar 系統路徑
@@ -93,8 +104,56 @@ parser.add_argument(
 parser.add_argument(
     "--refresh-interval",
     type=float,
-    default=2.5,
-    help="每 N 秒短暫激活 LINE 以刷新訊息 (預設: 2.5, 0 = 停用)",
+    default=30.0,
+    help="每 N 秒短暫激活 LINE 以刷新訊息 (預設: 30, 0 = 停用)",
+)
+parser.add_argument(
+    "--idle-threshold",
+    type=float,
+    default=IDLE_THRESHOLD,
+    help="系統閒置超過 N 秒才刷新 LINE (預設: 10)",
+)
+parser.add_argument(
+    "--poll-interval",
+    type=float,
+    default=POLL_INTERVAL_ACTIVE,
+    help="畫面活躍時的掃描間隔秒數 (預設: 0.8)",
+)
+parser.add_argument(
+    "--idle-poll-interval",
+    type=float,
+    default=POLL_INTERVAL_IDLE,
+    help="畫面靜止 15 秒後的掃描間隔秒數 (預設: 1.5)",
+)
+parser.add_argument(
+    "--deep-idle-poll-interval",
+    type=float,
+    default=POLL_INTERVAL_DEEP_IDLE,
+    help="畫面靜止 120 秒後的掃描間隔秒數 (預設: 2.0)",
+)
+parser.add_argument(
+    "--safari-scan-interval",
+    type=float,
+    default=SAFARI_SCAN_INTERVAL,
+    help="Safari 直播視窗掃描最小間隔秒數 (預設: 2.0)",
+)
+parser.add_argument(
+    "--status-interval",
+    type=int,
+    default=STATUS_LOG_INTERVAL,
+    help="心跳狀態日誌間隔秒數 (預設: 60)",
+)
+parser.add_argument(
+    "--max-pionex-tabs",
+    type=int,
+    default=MAX_PIONEX_TABS,
+    help="領取完成後最多保留的舊 Pionex 紅包分頁數 (預設: 1, 0 = 不自動關閉)",
+)
+parser.add_argument(
+    "--save-debug",
+    action="store_true",
+    default=False,
+    help="首次未偵測到 QR code 時儲存除錯截圖至 debug_screenshots/ (預設: 關閉)",
 )
 parser.add_argument(
     "--login-check-interval",
@@ -231,14 +290,16 @@ formatter = logging.Formatter(
     "%(asctime)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
 )
 
-# 檔案處理器
-file_handler = logging.FileHandler(log_file, encoding="utf-8")
+# 檔案處理器（單檔上限 5 MB、最多保留 3 份備份，避免長期寫爆磁碟）
+file_handler = RotatingFileHandler(
+    log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
+)
 file_handler.setLevel(logging.INFO)
 file_handler.setFormatter(formatter)
 
-# 控制台處理器
+# 控制台處理器（launchd 非互動模式下僅輸出 WARNING+，避免 launchd_stdout.log 重複寫入並暴增至數百 MB）
 console_handler = logging.StreamHandler(sys.stdout)
-console_handler.setLevel(logging.INFO)
+console_handler.setLevel(logging.INFO if sys.stdout.isatty() else logging.WARNING)
 console_handler.setFormatter(formatter)
 
 # 加入處理器
@@ -273,14 +334,53 @@ def clean_debug_screenshots(max_keep=20):
     except Exception:
         pass
 
-clean_debug_screenshots(20)
-
-def extend_screencapture_approval():
-    """自動將 macOS 15 Sequoia 螢幕錄製免確認日期展延至 2099 年，並同步 5 項完整核心鍵值"""
+def _truncate_large_log(path, max_bytes=5 * 1024 * 1024, keep_tail_bytes=256 * 1024):
+    """若日誌檔案超過 max_bytes，安全截斷並保留尾端 keep_tail_bytes 供問題排查"""
     try:
-        replayd_plist = os.path.expanduser("~/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist")
+        if not path or not os.path.exists(path):
+            return False
+        size = os.path.getsize(path)
+        if size <= max_bytes:
+            return False
+        with open(path, "rb") as f:
+            f.seek(max(0, size - keep_tail_bytes))
+            tail = f.read()
+        with open(path, "wb") as f:
+            f.write(tail)
+        return True
+    except Exception:
+        return False
+
+
+def _entry_needs_approval_update(entry, min_year=2090):
+    """檢查 ScreenCaptureApprovals.plist 內單一執行檔紀錄是否需要更新"""
+    if not isinstance(entry, dict):
+        return True
+    if entry.get("kScreenCaptureAlertableUsageCount") != 0:
+        return True
+    last_alerted = entry.get("kScreenCaptureApprovalLastAlerted")
+    if last_alerted is None or getattr(last_alerted, "year", 0) < min_year:
+        return True
+    last_used = entry.get("kScreenCaptureApprovalLastUsed")
+    if last_used is None or getattr(last_used, "year", 0) < min_year:
+        return True
+    hint_date = entry.get("kScreenCapturePrivacyHintDate")
+    if hint_date is None or getattr(hint_date, "year", 0) < min_year:
+        return True
+    if entry.get("kScreenCapturePrivacyHintPolicy") != 7776000:
+        return True
+    return False
+
+
+def extend_screencapture_approval(replayd_plist_path=None):
+    """僅在 ScreenCaptureApprovals.plist 缺少項目或未展延至 2099 年時才寫入，
+    避免無意義地反覆觸發 defaults write 與 replayd plist 重寫/fsync。"""
+    try:
+        replayd_plist = replayd_plist_path or os.path.expanduser(
+            "~/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals.plist"
+        )
         if not os.path.exists(replayd_plist):
-            return
+            return False
         future_date = "2099-01-01 00:00:00 +0000"
         py_bin = sys.executable
         targets = list(dict.fromkeys([
@@ -292,8 +392,22 @@ def extend_screencapture_approval():
             "python.exe",
             "org.python.python"
         ]))
-        replayd_domain = os.path.expanduser("~/Library/Group Containers/group.com.apple.replayd/ScreenCaptureApprovals")
-        for p in targets:
+
+        existing = {}
+        try:
+            with open(replayd_plist, "rb") as f:
+                loaded = plistlib.load(f)
+                if isinstance(loaded, dict):
+                    existing = loaded
+        except Exception:
+            existing = {}
+
+        stale_targets = [p for p in targets if _entry_needs_approval_update(existing.get(p))]
+        if not stale_targets:
+            return False
+
+        replayd_domain = replayd_plist[:-6] if replayd_plist.endswith(".plist") else replayd_plist
+        for p in stale_targets:
             subprocess.run([
                 "defaults", "write", replayd_domain, p, "-dict",
                 "kScreenCaptureAlertableUsageCount", "-int", "0",
@@ -302,67 +416,28 @@ def extend_screencapture_approval():
                 "kScreenCapturePrivacyHintDate", "-date", future_date,
                 "kScreenCapturePrivacyHintPolicy", "-int", "7776000"
             ], capture_output=True, timeout=2)
+        return True
     except Exception:
-        pass
+        return False
 
 
-def _silently_dismiss_sequoia_dialog():
-    """在背景極速靜默點擊 macOS Sequoia 畫面存取確認彈窗（包含『允許一個月』/『繼續允許』等，零干擾）"""
-    try:
-        subprocess.run([
-            'osascript', '-e', '''
-            tell application "System Events"
-                set targetProcs to {"CoreServicesUIAgent", "UserNotificationCenter", "NotificationCenter"}
-                repeat with pName in targetProcs
-                    if exists (process pName) then
-                        tell process pName
-                            repeat with w in (every window)
-                                try
-                                    set btnList to {}
-                                    try
-                                        set btnList to btnList & (every button of w)
-                                    end try
-                                    try
-                                        set btnList to btnList & (every button of every sheet of w)
-                                    end try
-                                    try
-                                        set btnList to btnList & (every button of every group of w)
-                                    end try
-                                    repeat with b in btnList
-                                        set bName to (name of b as string)
-                                        if (bName is "好" or bName is "OK" or bName contains "好" or bName contains "OK" or bName contains "允許" or bName contains "Allow" or bName contains "保留" or bName contains "Keep" or bName is "關閉" or bName is "Close") then
-                                            click b
-                                            exit repeat
-                                        end if
-                                    end repeat
-                                end try
-                            end repeat
-                        end tell
-                    end if
-                end repeat
-            end tell
-            '''
-        ], capture_output=True, timeout=2)
-    except Exception:
-        pass
+_approval_daemon_started = False
 
 
-def _start_dismiss_daemon():
-    """在背景常駐持續靜默檢查，一旦有權限彈窗即刻自動點擊『允許』，並定期維護免提示狀態"""
+def _start_approval_maintenance_daemon():
+    """每小時檢查一次 ScreenCaptureApprovals.plist（已展延至 2099 年時為零磁碟寫入 no-op），
+    已移除舊版每 30 秒無條件呼叫 System Events 的重複彈窗輪詢。"""
+    global _approval_daemon_started
+    if _approval_daemon_started:
+        return
+    _approval_daemon_started = True
+
     def _loop():
-        count = 0
         while True:
-            _silently_dismiss_sequoia_dialog()
-            count += 1
-            if count >= 120:  # 每小時維護重設一次計數，不殺死 replayd 避免引起重連彈窗
-                extend_screencapture_approval()
-                count = 0
-            time.sleep(30.0)
-    threading.Thread(target=_loop, daemon=True).start()
+            time.sleep(3600.0)
+            extend_screencapture_approval()
 
-
-extend_screencapture_approval()
-_start_dismiss_daemon()
+    threading.Thread(target=_loop, daemon=True, name="ApprovalMaintenanceThread").start()
 
 _ZXING_AVAILABLE = False
 _PYZBAR_AVAILABLE = False
@@ -555,28 +630,48 @@ def reset_dashuxiong_cooldown():
 
 
 _MEM_RESTART_MARKER = os.path.join(logs_dir, ".mem_restart_preserve_cooldown")
-_IS_SILENT_MEM_RESTART = os.path.exists(_MEM_RESTART_MARKER)
+_IS_SILENT_MEM_RESTART = False
 _RESTORED_PROCESSED_URLS = set()
 _RESTORED_PROCESSED_TOKENS = set()
-if _IS_SILENT_MEM_RESTART:
-    try:
-        with open(_MEM_RESTART_MARKER, "r", encoding="utf-8") as _mf:
-            _raw_marker = _mf.read().strip()
-        if _raw_marker.startswith("{"):
-            _mdata = json.loads(_raw_marker)
-            _RESTORED_PROCESSED_URLS = set(_mdata.get("processed_urls", []))
-            _RESTORED_PROCESSED_TOKENS = set(_mdata.get("processed_tokens", []))
-    except Exception:
-        pass
-    try:
-        os.remove(_MEM_RESTART_MARKER)
-    except Exception:
-        pass
-    logger.info(
-        f"♻️  [記憶體釋放重啟] 偵測到自動記憶體回收重啟，保留大樹熊冷卻狀態與 {len(_RESTORED_PROCESSED_TOKENS)} 筆已處理紅包紀錄"
-    )
-elif getattr(args, "reset_cooldown", True):
-    reset_dashuxiong_cooldown()
+_startup_init_done = False
+
+
+def _run_startup_init():
+    """執行啟動初始化（避免在 module import 或 --help 時產生檔案副作用與背景執行緒）"""
+    global _IS_SILENT_MEM_RESTART, _RESTORED_PROCESSED_URLS, _RESTORED_PROCESSED_TOKENS, _startup_init_done
+    if _startup_init_done:
+        return
+    _startup_init_done = True
+
+    _truncate_large_log(os.path.join(logs_dir, "launchd_stdout.log"))
+    _truncate_large_log(os.path.join(logs_dir, "launchd_stderr.log"))
+    clean_debug_screenshots(20)
+
+    _IS_SILENT_MEM_RESTART = os.path.exists(_MEM_RESTART_MARKER)
+    if _IS_SILENT_MEM_RESTART:
+        try:
+            with open(_MEM_RESTART_MARKER, "r", encoding="utf-8") as _mf:
+                _raw_marker = _mf.read().strip()
+            if _raw_marker.startswith("{"):
+                _mdata = json.loads(_raw_marker)
+                _RESTORED_PROCESSED_URLS = set(_mdata.get("processed_urls", []))
+                _RESTORED_PROCESSED_TOKENS = set(_mdata.get("processed_tokens", []))
+        except Exception:
+            pass
+        try:
+            os.remove(_MEM_RESTART_MARKER)
+        except Exception:
+            pass
+        _global_processed_urls.update(_RESTORED_PROCESSED_URLS)
+        _global_processed_tokens.update(_RESTORED_PROCESSED_TOKENS)
+        logger.info(
+            f"♻️  [記憶體釋放重啟] 偵測到自動記憶體回收重啟，保留大樹熊冷卻狀態與 {len(_RESTORED_PROCESSED_TOKENS)} 筆已處理紅包紀錄"
+        )
+    elif getattr(args, "reset_cooldown", True):
+        reset_dashuxiong_cooldown()
+
+    extend_screencapture_approval()
+    _start_approval_maintenance_daemon()
 
 
 def _get_process_phys_footprint_mb():
@@ -688,7 +783,7 @@ def is_dashuxiong_sender(frame, message_rect):
             name_x2 = min(fw, max(rx + rw + 100, 500))
             name_zone = frame[y1:name_y2, 0:name_x2]
             if name_zone.size > 0:
-                ok, pbuf = cv2.imencode(".png", name_zone)
+                ok, pbuf = _encode_for_vision(name_zone)
                 if ok:
                     import Foundation
                     from Vision import VNRecognizeTextRequest, VNImageRequestHandler
@@ -712,21 +807,59 @@ def is_dashuxiong_sender(frame, message_rect):
         return False, 0.0, ""
 
 
-def _take_fullscreen():
-    """使用 Quartz API 截取全螢幕（不觸發 screencapture 權限對話框）"""
+def _encode_for_vision(img):
+    """優先使用無壓縮 BMP 編碼傳給 macOS Vision（省去 zlib 壓縮 CPU 開銷，畫質無損）"""
+    if img is None or img.size == 0:
+        return False, None
+    ok, buf = cv2.imencode(".bmp", img)
+    if ok:
+        return ok, buf
+    return cv2.imencode(".png", img, [int(cv2.IMWRITE_PNG_COMPRESSION), 1])
+
+
+_window_list_cache_lock = threading.Lock()
+_window_list_cache = None
+_window_list_cache_ts = 0.0
+
+
+def get_cached_onscreen_windows(max_age=WINDOW_LIST_CACHE_TTL, force_refresh=False):
+    """取得並快取螢幕上可見視窗清單（供主迴圈、彈窗預篩與 BannerWatcher 共享，降低 WindowServer 查詢）"""
+    global _window_list_cache, _window_list_cache_ts
+    now = time.monotonic()
+    with _window_list_cache_lock:
+        if (
+            not force_refresh
+            and _window_list_cache is not None
+            and (now - _window_list_cache_ts) < max_age
+        ):
+            return _window_list_cache
+
+    options = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
+    window_list = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID) or []
+    with _window_list_cache_lock:
+        _window_list_cache = list(window_list)
+        _window_list_cache_ts = time.monotonic()
+        return _window_list_cache
+
+
+def _take_fullscreen(nominal_resolution=False):
+    """使用 Quartz API 截取全螢幕（nominal_resolution=True 時採 1x 名義解析度，降低 75% 像素讀取）"""
     try:
         main_display = Quartz.CGMainDisplayID()
         logical_w = Quartz.CGDisplayPixelsWide(main_display)
+        img_opts = Quartz.kCGWindowImageDefault
+        if nominal_resolution:
+            img_opts |= Quartz.kCGWindowImageNominalResolution
 
         image_ref = Quartz.CGWindowListCreateImage(
             Quartz.CGRectInfinite,
             Quartz.kCGWindowListOptionOnScreenOnly,
             Quartz.kCGNullWindowID,
-            Quartz.kCGWindowImageDefault,
+            img_opts,
         )
         if image_ref is None:
             logger.debug("CGWindowListCreateImage 回傳 None")
-            return None, 2
+            return None, (1.0 if nominal_resolution else 2.0)
 
         width = Quartz.CGImageGetWidth(image_ref)
         height = Quartz.CGImageGetHeight(image_ref)
@@ -736,18 +869,18 @@ def _take_fullscreen():
         data_provider = Quartz.CGImageGetDataProvider(image_ref)
         raw_data = Quartz.CGDataProviderCopyData(data_provider)
         if raw_data is None:
-            return None, 2
+            return None, (1.0 if nominal_resolution else 2.0)
 
         buf = np.frombuffer(raw_data, dtype=np.uint8)
         buf = buf.reshape((height, bytes_per_row))
         img = buf[:, :width * 4].reshape((height, width, 4))[:, :, :3].copy()
         del buf, raw_data, data_provider, image_ref
 
-        scale = width / logical_w if logical_w else 2
+        scale = width / logical_w if logical_w else (1.0 if nominal_resolution else 2.0)
         return img, scale
     except Exception as e:
         logger.debug(f"Quartz 全螢幕截圖失敗: {e}")
-    return None, 2
+    return None, (1.0 if nominal_resolution else 2.0)
 
 
 def _crop_window(full_screen, bounds, scale):
@@ -761,28 +894,33 @@ def _crop_window(full_screen, bounds, scale):
     return cropped if cropped.size > 0 else None
 
 
-
-
-def _capture_window_by_id(wid):
-    """使用 Quartz API 直接依 window_id 截取單一視窗（即使視窗被其他應用程式遮擋也能完整截取，且不觸發 CLI 權限彈窗）"""
+def _capture_window_by_id(wid, rect=None, nominal_resolution=False):
+    """使用 Quartz API 依 window_id 截取單一視窗（支援指定 ROI 區域與 1x nominal 解析度探測）"""
     try:
+        capture_rect = rect if rect is not None else Quartz.CGRectNull
+        img_opts = Quartz.kCGWindowImageBoundsIgnoreFraming
+        if nominal_resolution:
+            img_opts |= Quartz.kCGWindowImageNominalResolution
         image_ref = Quartz.CGWindowListCreateImage(
-            Quartz.CGRectNull,
+            capture_rect,
             Quartz.kCGWindowListOptionIncludingWindow,
             wid,
-            Quartz.kCGWindowImageBoundsIgnoreFraming,
+            img_opts,
         )
         if image_ref is None:
             return None
         width = Quartz.CGImageGetWidth(image_ref)
         height = Quartz.CGImageGetHeight(image_ref)
-        if width < 50 or height < 50:
+        min_dim = 30 if rect is not None else 50
+        if width < min_dim or height < min_dim:
+            del image_ref
             return None
         import numpy as np
         bytes_per_row = Quartz.CGImageGetBytesPerRow(image_ref)
         data_provider = Quartz.CGImageGetDataProvider(image_ref)
         raw_data = Quartz.CGDataProviderCopyData(data_provider)
         if raw_data is None:
+            del data_provider, image_ref
             return None
         buf = np.frombuffer(raw_data, dtype=np.uint8)
         buf = buf.reshape((height, bytes_per_row))
@@ -792,6 +930,142 @@ def _capture_window_by_id(wid):
     except Exception as e:
         logger.debug(f"Quartz 單視窗截圖失敗 (wid={wid}): {e}")
     return None
+
+
+def _build_window_roi_rect(bounds, is_browser=False):
+    """計算視窗監控 ROI（邏輯座標 CGRect）：
+    LINE 排除頂部 6% 標題列與底部 14% 輸入框游標閃爍區；瀏覽器排除頂部 8% 工具列。"""
+    if not bounds:
+        return None
+    x = float(bounds.get("X", 0))
+    y = float(bounds.get("Y", 0))
+    w = float(bounds.get("Width", 0))
+    h = float(bounds.get("Height", 0))
+    if w < 80 or h < 80:
+        return None
+    top_ratio = 0.08 if is_browser else 0.06
+    bot_ratio = 0.0 if is_browser else 0.14
+    roi_y = y + h * top_ratio
+    roi_h = h * (1.0 - top_ratio - bot_ratio)
+    if roi_h < 80:
+        return None
+    return Quartz.CGRectMake(x, roi_y, w, roi_h)
+
+
+_OVERLAY_IGNORE_OWNERS = {"Window Server", "NotificationCenter", "通知中心", "ControlCenter", "Dock"}
+
+
+def _is_window_occluded(target_index, target_bounds, raw_window_list):
+    """判斷目標視窗是否被前方不透明視窗遮蔽超過 1% 面積"""
+    tx = float(target_bounds.get("X", 0))
+    ty = float(target_bounds.get("Y", 0))
+    tw = float(target_bounds.get("Width", 0))
+    th = float(target_bounds.get("Height", 0))
+    target_area = tw * th
+    if target_area <= 0:
+        return False
+
+    for other in raw_window_list[:target_index]:
+        layer = other.get("kCGWindowLayer", 0)
+        if layer > 10 or layer < 0:
+            continue
+        owner = other.get("kCGWindowOwnerName", "") or ""
+        if owner in _OVERLAY_IGNORE_OWNERS:
+            continue
+        alpha = other.get("kCGWindowAlpha", 1.0)
+        if alpha is not None and alpha <= 0.01:
+            continue
+        ob = other.get("kCGWindowBounds", {})
+        ox = float(ob.get("X", 0))
+        oy = float(ob.get("Y", 0))
+        ow = float(ob.get("Width", 0))
+        oh = float(ob.get("Height", 0))
+        ix = max(0.0, min(tx + tw, ox + ow) - max(tx, ox))
+        iy = max(0.0, min(ty + th, oy + oh) - max(ty, oy))
+        if (ix * iy) / target_area > 0.01:
+            return True
+    return False
+
+
+def _capture_window_probe(wid, bounds, is_browser=False):
+    """以 1x 名義解析度擷取視窗 ROI 作為輕量差異探測影格。回傳 (img, is_roi)。"""
+    roi_rect = _build_window_roi_rect(bounds, is_browser=is_browser)
+    if roi_rect is not None:
+        img = _capture_window_by_id(wid, rect=roi_rect, nominal_resolution=True)
+        if img is not None:
+            return img, True
+    img = _capture_window_by_id(wid, rect=None, nominal_resolution=True)
+    return img, False
+
+
+def _capture_unoccluded_probe_batch(window_infos):
+    """對 2 個以上未被遮蔽且相鄰的視窗，合併為單次 1x CGWindowListCreateImage 呼叫再於記憶體切片，
+    減少 replayd IPC / ScreenCaptureApprovals.plist fsync 次數。回傳 dict[wid] -> (img, True)。"""
+    results = {}
+    candidates = []
+    for w in window_infos:
+        if w.get("occluded", True):
+            continue
+        roi = _build_window_roi_rect(w["bounds"], is_browser=w.get("is_browser", False))
+        if roi is None:
+            continue
+        rx, ry = float(roi.origin.x), float(roi.origin.y)
+        rw, rh = float(roi.size.width), float(roi.size.height)
+        candidates.append((w["window_id"], rx, ry, rw, rh))
+
+    if len(candidates) < 2:
+        return results
+
+    min_x = min(c[1] for c in candidates)
+    min_y = min(c[2] for c in candidates)
+    max_x = max(c[1] + c[3] for c in candidates)
+    max_y = max(c[2] + c[4] for c in candidates)
+    union_w = max_x - min_x
+    union_h = max_y - min_y
+    union_area = union_w * union_h
+    sum_area = sum(c[3] * c[4] for c in candidates)
+    if union_area <= 0 or sum_area <= 0 or union_area > 1.5 * sum_area:
+        return results
+
+    try:
+        union_rect = Quartz.CGRectMake(min_x, min_y, union_w, union_h)
+        image_ref = Quartz.CGWindowListCreateImage(
+            union_rect,
+            Quartz.kCGWindowListOptionOnScreenOnly,
+            Quartz.kCGNullWindowID,
+            Quartz.kCGWindowImageNominalResolution,
+        )
+        if image_ref is None:
+            return results
+        width = Quartz.CGImageGetWidth(image_ref)
+        height = Quartz.CGImageGetHeight(image_ref)
+        if width < 30 or height < 30:
+            del image_ref
+            return results
+        bytes_per_row = Quartz.CGImageGetBytesPerRow(image_ref)
+        data_provider = Quartz.CGImageGetDataProvider(image_ref)
+        raw_data = Quartz.CGDataProviderCopyData(data_provider)
+        if raw_data is None:
+            del data_provider, image_ref
+            return results
+        buf = np.frombuffer(raw_data, dtype=np.uint8).reshape((height, bytes_per_row))
+        full_img = buf[:, :width * 4].reshape((height, width, 4))[:, :, :3].copy()
+        del buf, raw_data, data_provider, image_ref
+
+        sx = width / union_w
+        sy = height / union_h
+        for wid, rx, ry, rw, rh in candidates:
+            x1 = max(0, int((rx - min_x) * sx))
+            y1 = max(0, int((ry - min_y) * sy))
+            x2 = min(width, int((rx - min_x + rw) * sx))
+            y2 = min(height, int((ry - min_y + rh) * sy))
+            crop = full_img[y1:y2, x1:x2]
+            if crop.size > 0:
+                results[wid] = (crop.copy(), True)
+        del full_img
+    except Exception as e:
+        logger.debug(f"批次視窗 ROI 探測失敗，改用單視窗擷取: {e}")
+    return results
 
 
 # 掃描 QR code / 文字連結 / 密語的來源視窗（owner 名稱關鍵字）。
@@ -806,17 +1080,13 @@ if getattr(args, "scan_safari", True):
     SCAN_WINDOW_OWNERS.append("Safari")
     logger.info("🔍 已啟用掃描 Safari 瀏覽器視窗 (支援 YouTube 直播紅包 QR Code)")
     
-def get_line_window_image():
-    """截取所有監控來源視窗畫面（LINE 聊天室視窗與 Safari 直播/網頁視窗）
-    回傳 list of (frame, window_id, bounds, name) 或 None"""
+def get_target_windows(force_refresh=False):
+    """取得排序與過濾後的目標監控視窗清單（重用共享視窗快取，並標記 is_browser 與 occluded）"""
     try:
-        # 使用 OnScreenOnly 取得目前螢幕上所有可見視窗
-        options = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
-        window_list = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID)
-
+        window_list = get_cached_onscreen_windows(force_refresh=force_refresh)
         raw_target_windows = []
 
-        for window in window_list:
+        for idx, window in enumerate(window_list):
             owner = window.get("kCGWindowOwnerName", "")
             layer = window.get("kCGWindowLayer", 0)
             # 允許標準視窗層 (0) 與釘選/置頂浮動視窗層 (3, kCGFloatingWindowLevel)，排除選單/提示框/懸浮圖示
@@ -861,14 +1131,16 @@ def get_line_window_image():
                     "win_name": win_name,
                     "owner": owner,
                     "bounds": bounds,
+                    "is_browser": (owner.lower() != "line"),
+                    "occluded": _is_window_occluded(idx, bounds, window_list),
                 })
 
         if not raw_target_windows:
-            return None
+            return []
 
         # 若 Safari 視窗中有明確的直播/影片視窗（例如含有 YouTube / 直播 / Live），則優先僅監控該直播視窗，忽略其餘一般網頁視窗
         safari_stream_windows = [
-            w for w in raw_target_windows 
+            w for w in raw_target_windows
             if w["owner"].lower() == "safari" and any(k in w["win_name"].lower() for k in ["youtube", "直播", "live", "stream", "felisa", "twitch"])
         ]
         if safari_stream_windows:
@@ -884,7 +1156,7 @@ def get_line_window_image():
             line_windows.append(w)
 
         if not line_windows:
-            return None
+            return []
 
         # 優先掃描目標群組（熊熊福利社—交流群排第一，其次為其他 LINE 視窗，最後為瀏覽器視窗）
         line_windows.sort(
@@ -892,49 +1164,59 @@ def get_line_window_image():
                 0 if is_target_felisa_window(w["name"]) else (1 if w["owner"] == "LINE" else 2)
             )
         )
-
-        all_frames = []
-        full_img = None
-        scale = 2
-
-        for window_info in line_windows:
-            wid = window_info["window_id"]
-            bounds = window_info["bounds"]
-            name = window_info["name"]
-            # 優先使用單一視窗穿透截圖（即使 LINE 被其他視窗遮蓋也能擷取真實聊天畫面）
-            cropped = _capture_window_by_id(wid)
-            if cropped is None:
-                if full_img is None:
-                    full_img, scale = _take_fullscreen()
-                if full_img is not None:
-                    cropped = _crop_window(full_img, bounds, scale)
-            if cropped is not None:
-                all_frames.append((cropped, wid, bounds, name))
-
-        return all_frames if all_frames else None
-
+        return line_windows
     except Exception as e:
         logger.error(f"取得視窗列表失敗: {e}")
-    return None
+        return []
+
+
+def get_line_window_image():
+    """截取所有監控來源視窗畫面（向下相容介面；主迴圈已改用兩階段 ROI 探測）
+    回傳 list of (frame, window_id, bounds, name) 或 None"""
+    line_windows = get_target_windows()
+    if not line_windows:
+        return None
+
+    all_frames = []
+    full_img = None
+    scale = 2
+
+    for window_info in line_windows:
+        wid = window_info["window_id"]
+        bounds = window_info["bounds"]
+        name = window_info["name"]
+        cropped = _capture_window_by_id(wid)
+        if cropped is None:
+            if full_img is None:
+                full_img, scale = _take_fullscreen()
+            if full_img is not None:
+                cropped = _crop_window(full_img, bounds, scale)
+        if cropped is not None:
+            all_frames.append((cropped, wid, bounds, name))
+
+    return all_frames if all_frames else None
 
 
 def preprocess_image(frame):
-    """影像前處理以提高 QR code 辨識率"""
-    # 轉為灰階
+    """影像前處理以提高 QR code 辨識率（對已達 2x Retina 尺寸之影像不再無謂放大）"""
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    
-    # 只使用 2x 放大（3x 太慢）
-    upscaled_2x = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    h, w = gray.shape[:2]
+    max_dim = max(h, w)
+    if max_dim < 1600:
+        upscaled = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    elif max_dim < 2200:
+        s = 2200.0 / float(max_dim)
+        upscaled = cv2.resize(gray, (int(w * s), int(h * s)), interpolation=cv2.INTER_CUBIC)
+    else:
+        upscaled = gray
 
-    # 精簡處理方法，只保留最有效的
     processed_frames = [
-        gray,  # 原始灰階
-        upscaled_2x,  # 2倍放大
+        gray,
+        upscaled,
         cv2.adaptiveThreshold(
-            upscaled_2x, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2
-        ),  # 放大後自適應二值化（最有效）
+            upscaled, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2
+        ),
     ]
-
     return processed_frames
 
 
@@ -946,14 +1228,27 @@ _global_processed_urls = set(_RESTORED_PROCESSED_URLS)
 _window_frame_sigs = {}
 
 
-def _frame_unchanged(window_id, frame):
-    # 排除頂部標題列 (前 6%) 與底部輸入框/工具列 (後 14%)，避免游標閃爍 (cursor blink) 導致無效高頻觸發 OCR
-    h = frame.shape[0]
-    y1 = int(h * 0.06)
-    y2 = int(h * 0.86)
-    chat_region = frame[y1:y2] if (y2 - y1) > 100 else frame
-    # 取樣 8x8 格點比對，精確偵測新訊息氣泡與 QR Code
-    sig = chat_region[::8, ::8]
+def _prune_window_frame_sigs(active_window_ids):
+    """清理已關閉視窗的畫面簽章快取，避免記憶體殘留"""
+    active_set = set(active_window_ids)
+    stale = [wid for wid in _window_frame_sigs if wid not in active_set]
+    for wid in stale:
+        _window_frame_sigs.pop(wid, None)
+
+
+def _frame_unchanged(window_id, frame, is_roi=False, stride=None):
+    if is_roi:
+        chat_region = frame
+        step = stride if stride is not None else 4
+    else:
+        # 排除頂部標題列 (前 6%) 與底部輸入框/工具列 (後 14%)，避免游標閃爍 (cursor blink) 導致無效高頻觸發 OCR
+        h = frame.shape[0]
+        y1 = int(h * 0.06)
+        y2 = int(h * 0.86)
+        chat_region = frame[y1:y2] if (y2 - y1) > 100 else frame
+        step = stride if stride is not None else 8
+
+    sig = chat_region[::step, ::step]
     old_sig = _window_frame_sigs.get(window_id)
     if old_sig is not None and old_sig.shape == sig.shape:
         # 容忍極小微小雜訊 (小於 25 個採樣點變動視為未變，杜絕亞像素渲染、輕微抗鋸齒引發的高頻無效 OCR)
@@ -969,14 +1264,69 @@ _claiming_in_progress = False
 _last_claim_start_time = 0  # 上次開始領取的時間戳
 
 
-def get_system_idle_time():
-    """取得 macOS 系統閒置時間（秒）"""
+def _get_frontmost_app_info():
+    """透過 AppKit 取得目前前景應用程式 (名稱, bundle_id)，零子行程開銷"""
     try:
-        cmd = "ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {print $NF/1000000000; exit}'"
-        result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=2)
-        return float(result.stdout.strip())
+        from AppKit import NSWorkspace
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if app is not None:
+            return app.localizedName(), app.bundleIdentifier()
     except Exception:
-        return 0.0
+        pass
+    return None, None
+
+
+def _is_app_running(app_name, bundle_id=None):
+    """透過 AppKit 檢查應用程式是否正在執行（避免呼叫 System Events）"""
+    try:
+        from AppKit import NSWorkspace
+        target_lower = (app_name or "").lower()
+        for app in NSWorkspace.sharedWorkspace().runningApplications():
+            if bundle_id and app.bundleIdentifier() == bundle_id:
+                return True
+            if target_lower and (app.localizedName() or "").lower() == target_lower:
+                return True
+        return False
+    except Exception:
+        return True  # AppKit 不可用時保守回傳 True 以免誤跳過功能
+
+
+def _activate_line_native():
+    """優先透過 AppKit 原生激活 LINE（零 osascript 子行程），失敗才退回 osascript"""
+    try:
+        from AppKit import NSRunningApplication, NSApplicationActivateIgnoringOtherApps
+        apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_("jp.naver.line.mac")
+        if apps and len(apps) > 0:
+            apps[0].activateWithOptions_(NSApplicationActivateIgnoringOtherApps)
+            return True
+    except Exception:
+        pass
+    try:
+        subprocess.run(
+            ["osascript", "-e", 'tell application "LINE" to activate'],
+            capture_output=True, timeout=3,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def get_system_idle_time():
+    """透過 Quartz 原生 API 取得 macOS 系統閒置時間（秒，零子行程/shell 開銷）"""
+    try:
+        return float(
+            Quartz.CGEventSourceSecondsSinceLastEventType(
+                Quartz.kCGEventSourceStateCombinedSessionState,
+                Quartz.kCGAnyInputEventType,
+            )
+        )
+    except Exception:
+        try:
+            cmd = "ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {print $NF/1000000000; exit}'"
+            result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=2)
+            return float(result.stdout.strip())
+        except Exception:
+            return 0.0
 
 
 def extract_pionex_cards_in_frame(frame):
@@ -990,7 +1340,18 @@ def extract_pionex_cards_in_frame(frame):
     try:
         import re
         import numpy as np
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        # 對高解析度畫面降採樣 0.5x 加速橘色卡片輪廓搜尋，定位後回原圖滿解析度裁切
+        fh, fw = frame.shape[:2]
+        if fh > 700 or fw > 700:
+            detect_frame = cv2.resize(frame, (fw // 2, fh // 2), interpolation=cv2.INTER_AREA)
+            coord_scale = 2.0
+            min_area, min_w, min_h = 2000, 40, 50
+        else:
+            detect_frame = frame
+            coord_scale = 1.0
+            min_area, min_w, min_h = 8000, 80, 100
+
+        hsv = cv2.cvtColor(detect_frame, cv2.COLOR_BGR2HSV)
         # 匹配派網特色橘色卡片主色調
         mask = cv2.inRange(hsv, np.array([7, 130, 150]), np.array([25, 255, 255]))
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
@@ -1003,7 +1364,7 @@ def extract_pionex_cards_in_frame(frame):
         def _ocr_strip(img_strip):
             if img_strip is None or img_strip.shape[0] < 6 or img_strip.shape[1] < 20:
                 return []
-            ok, pbuf = cv2.imencode(".png", img_strip)
+            ok, pbuf = _encode_for_vision(img_strip)
             if not ok:
                 return []
             pdata = Foundation.NSData.dataWithBytes_length_(pbuf.tobytes(), len(pbuf))
@@ -1028,7 +1389,7 @@ def extract_pionex_cards_in_frame(frame):
         def _ocr_full_card(img):
             if img is None:
                 return []
-            ok, pbuf = cv2.imencode(".png", img)
+            ok, pbuf = _encode_for_vision(img)
             if not ok:
                 return []
             pdata = Foundation.NSData.dataWithBytes_length_(pbuf.tobytes(), len(pbuf))
@@ -1045,13 +1406,19 @@ def extract_pionex_cards_in_frame(frame):
 
         for c in cnts:
             area = cv2.contourArea(c)
-            if area < 8000:
+            if area < min_area:
                 continue
-            x, y, w, h = cv2.boundingRect(c)
-            aspect = h / float(w)
-            if not (0.65 <= aspect <= 3.5 and w >= 80 and h >= 100):
+            dx, dy, dw, dh = cv2.boundingRect(c)
+            aspect = dh / float(dw)
+            if not (0.65 <= aspect <= 3.5 and dw >= min_w and dh >= min_h):
                 continue
 
+            x = max(0, int(dx * coord_scale))
+            y = max(0, int(dy * coord_scale))
+            w = min(fw - x, int(dw * coord_scale))
+            h = min(fh - y, int(dh * coord_scale))
+            if w < 80 or h < 100:
+                continue
             card = frame[y:y+h, x:x+w]
             card_tokens = set()
 
@@ -1526,7 +1893,7 @@ def run_vision_ocr(frame):
     if fh < 100 or fw < 200:
         return []
     try:
-        ok, png_buf = cv2.imencode(".png", frame)
+        ok, png_buf = _encode_for_vision(frame)
         if not ok:
             return []
         import Foundation
@@ -1734,33 +2101,38 @@ def extract_pionex_url(ocr_texts):
 _dismiss_dialog_lock = threading.Lock()
 
 
-def dismiss_system_dialogs():
-    """自動關閉系統錯誤對話框（如無法連接 SeaniPad）與授權對話框（如「允許略過系統私密視窗選擇器」）"""
-    global _claiming_in_progress
-    if _claiming_in_progress or not _dismiss_dialog_lock.acquire(blocking=False):
-        return
+_DIALOG_STANDARD_OWNERS = {"UserNotificationCenter", "CoreServicesUIAgent", "SecurityAgent"}
 
-    try:
-        candidates = ["UserNotificationCenter", "CoreServicesUIAgent", "SecurityAgent", "NotificationCenter"]
-        pattern = "|".join(candidates)
-        running_targets = []
-        try:
-            res = subprocess.run(["pgrep", "-l", "-f", pattern], capture_output=True, text=True, timeout=1)
-            if res.stdout:
-                for c in candidates:
-                    if c in res.stdout:
-                        running_targets.append(c)
-        except Exception:
-            running_targets = candidates
 
-        if not running_targets:
-            return
+def _detect_dialog_owner_processes(window_list):
+    """以輕量 Quartz 視窗清單預先篩選是否真有系統對話框存在，
+    若無則完全跳過 pgrep / osascript / System Events 呼叫，大幅降低 unified log 與 TCC 開銷。"""
+    found = set()
+    for w in (window_list or []):
+        owner = (w.get("kCGWindowOwnerName", "") or "").strip()
+        layer = w.get("kCGWindowLayer", 0)
+        bounds = w.get("kCGWindowBounds", {})
+        bw = float(bounds.get("Width", 0))
+        bh = float(bounds.get("Height", 0))
 
-        plist_str = ", ".join([f'"{p}"' for p in running_targets])
-        script = f'''
-        tell application "System Events"
-            set resList to {{}}
-            repeat with pName in {{{plist_str}}}
+        if owner in _DIALOG_STANDARD_OWNERS:
+            if 120 <= bw <= 900 and 60 <= bh <= 700:
+                found.add(owner)
+        elif owner in ("NotificationCenter", "通知中心"):
+            # 嚴格排除 layer 23 的全螢幕通知中心覆蓋層 (w > 800)，僅辨識標準層小型對話框
+            if layer == 0 and 150 <= bw <= 700 and 80 <= bh <= 500:
+                found.add("NotificationCenter")
+    return sorted(found)
+
+
+def _build_dismiss_dialog_applescript(target_processes):
+    """產生系統對話框自動點擊 AppleScript（嚴格排除『不允許』/『Don't Allow』等負面按鈕）"""
+    plist_str = ", ".join([f'"{p}"' for p in target_processes])
+    return f'''
+    tell application "System Events"
+        set resList to {{}}
+        repeat with pName in {{{plist_str}}}
+            if exists (process pName) then
                 tell process pName
                     repeat with w in (every window)
                         try
@@ -1778,7 +2150,9 @@ def dismiss_system_dialogs():
                             repeat with b in btnList
                                 try
                                     set bName to (name of b as string)
-                                    if (bName is "好" or bName is "OK" or bName contains "好" or bName contains "OK" or bName contains "允許" or bName contains "Allow" or bName contains "保留" or bName contains "Keep" or bName is "關閉" or bName is "Close") then
+                                    set isNegative to (bName contains "不允許" or bName contains "不允许" or bName contains "不保留" or bName contains "不好" or bName contains "拒絕" or bName contains "拒绝" or bName contains "取消" or bName contains "稍後" or bName contains "稍后" or bName contains "Don't" or bName contains "Don’t" or bName contains "Do Not" or bName contains "Disallow" or bName contains "Deny" or bName contains "Cancel" or bName contains "Not Now" or bName contains "Decline")
+                                    set isPositive to (bName is "好" or bName is "OK" or bName is "允許" or bName is "允许" or bName is "繼續允許" or bName is "继续允许" or bName is "允許一個月" or bName is "Allow" or bName is "Continue to Allow" or bName is "Keep Allowing" or bName is "保留" or bName is "Keep" or bName is "關閉" or bName is "Close" or (bName contains "允許") or (bName contains "Allow"))
+                                    if (not isNegative) and isPositive then
                                         click b
                                         set end of resList to (pName & "|" & wTitle & "|" & bName)
                                         exit repeat
@@ -1788,10 +2162,25 @@ def dismiss_system_dialogs():
                         end try
                     end repeat
                 end tell
-            end repeat
-            return resList
-        end tell
-        '''
+            end if
+        end repeat
+        return resList
+    end tell
+    '''
+
+
+def dismiss_system_dialogs():
+    """自動關閉系統錯誤對話框（如無法連接 SeaniPad）與授權對話框（先以 Quartz 視窗清單預篩，無彈窗時零系統呼叫）"""
+    global _claiming_in_progress
+    if _claiming_in_progress or not _dismiss_dialog_lock.acquire(blocking=False):
+        return
+
+    try:
+        running_targets = _detect_dialog_owner_processes(get_cached_onscreen_windows())
+        if not running_targets:
+            return
+
+        script = _build_dismiss_dialog_applescript(running_targets)
         result = subprocess.run(
             ['osascript', '-e', script],
             capture_output=True, text=True, timeout=5
@@ -3254,11 +3643,11 @@ def send_line_login_card(target_url="https://www.pionex.com/zh-TW/sign", raw_png
 
 def send_pionex_heartbeat():
     """在 Safari 背景向 Pionex 發送輕量心跳請求，保持 Token 活性並觸發自動刷新 (Keep-Alive)"""
+    if not _is_app_running("Safari", "com.apple.Safari"):
+        return False
+
     script = '''
-    tell application "System Events"
-        set isRunning to (exists (processes where name is "Safari"))
-    end tell
-    if not isRunning then
+    if application "Safari" is not running then
         return "SAFARI_NOT_RUNNING"
     end if
 
@@ -3460,12 +3849,12 @@ def check_pionex_login_status(notify_on_success=True, bring_to_front_if_expired=
     """檢查 Safari 中 Pionex 的登入狀態（偵測是否因滿 14 天被強制登出）。
     回傳 True (已登入), False (未登入/已過期), None (無法檢查或 Safari 未啟動)"""
     import json
+    if not _is_app_running("Safari", "com.apple.Safari"):
+        logger.info("ℹ️ Safari 尚未啟動，跳過本次登入巡檢（等待 Safari 開啟後重試）")
+        return None
     try:
         script = '''
-        tell application "System Events"
-            set isRunning to (exists (processes where name is "Safari"))
-        end tell
-        if not isRunning then
+        if application "Safari" is not running then
             return "SAFARI_NOT_RUNNING"
         end if
 
@@ -3614,7 +4003,7 @@ def check_pionex_login_status(notify_on_success=True, bring_to_front_if_expired=
 
 
 def activate_line_for_refresh():
-    """將 LINE 帶到前台並模擬微小滑鼠移動以強制刷新訊息。"""
+    """若 LINE 不在前景才以 AppKit 原生激活並模擬微小滑鼠移動以刷新訊息（零 osascript 開銷）。"""
     if _claiming_in_progress:
         logger.debug("正在領取紅包，跳過 LINE 刷新")
         return False
@@ -3622,14 +4011,15 @@ def activate_line_for_refresh():
     if time.monotonic() - _last_claim_start_time < 5:
         logger.debug("剛完成紅包領取，跳過 LINE 刷新")
         return False
+    fm_name, fm_bundle = _get_frontmost_app_info()
+    if fm_bundle == "jp.naver.line.mac" or (fm_name or "").lower() == "line":
+        logger.debug("LINE 已在前景，跳過喚醒刷新")
+        return False
     try:
         with objc.autorelease_pool():
             # 只把 LINE app 帶到前景刷新訊息，不聚焦特定對話。
             # 不可 AXRaise 個別聊天視窗——那會讓 LINE 把該對話標成已讀。
-            subprocess.run(
-                ["osascript", "-e", 'tell application "LINE" to activate'],
-                capture_output=True, timeout=3,
-            )
+            _activate_line_native()
             time.sleep(0.1)
             # 模擬滑鼠微移，強制 LINE 刷新訊息
             pos = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
@@ -3684,8 +4074,9 @@ def _read_barcodes_safe(img):
         return []
 
 
-def detect_qrcodes(frame, save_debug=False):
-    """偵測 QR codes，支援 zxing-cpp（高辨識率）、pyzbar 及多種影像前處理方法"""
+def detect_qrcodes(frame, save_debug=False, fast_mode=False):
+    """偵測 QR codes，支援 zxing-cpp（高辨識率）、pyzbar 及懶載入前處理。
+    fast_mode=True 用於 Safari/Dia 直播視窗，只執行 zxing-cpp 原圖掃描以極致節省 CPU。"""
     all_urls = set()
 
     # 1. 優先使用 zxing-cpp 直接解碼（速度約 2~10ms，設定安全參數防死結）
@@ -3711,6 +4102,9 @@ def detect_qrcodes(frame, save_debug=False):
         except Exception as e:
             logger.debug(f"zxing 偵測例外: {e}")
 
+    if fast_mode:
+        return all_urls
+
     # 2. 嘗試 pyzbar 原始影像
     if _PYZBAR_AVAILABLE:
         try:
@@ -3732,57 +4126,87 @@ def detect_qrcodes(frame, save_debug=False):
         except Exception as e:
             logger.debug(f"pyzbar 偵測例外: {e}")
 
-    # 3. 嘗試前處理後的影像
-    processed_frames = preprocess_image(frame)
-    for i, processed in enumerate(processed_frames):
-        scale_div = 2.0 if i > 0 else 1.0
-        # zxing-cpp 內建最佳 LocalAverage 二值化與多尺度演算法，僅需在原圖與灰階圖 (i=0) 上運行；
-        # 絕對不可傳入放大 (i=1) 或二值化噪點影像 (i=2)，避免 C++ 底層發生病態回溯死結
-        if _ZXING_AVAILABLE and i == 0:
-            try:
-                results = _read_barcodes_safe(processed)
-                for r in results:
-                    if r.valid and r.text:
-                        all_urls.add(r.text)
-                        try:
-                            xs = [r.position.top_left.x / scale_div, r.position.top_right.x / scale_div, r.position.bottom_right.x / scale_div, r.position.bottom_left.x / scale_div]
-                            ys = [r.position.top_left.y / scale_div, r.position.top_right.y / scale_div, r.position.bottom_right.y / scale_div, r.position.bottom_left.y / scale_div]
-                            rect = (int(min(xs)), int(min(ys)), int(max(xs) - min(xs)), int(max(ys) - min(ys)))
-                            is_dsx, dsx_score, _ = is_dashuxiong_sender(frame, rect)
-                            if is_dsx:
-                                mark_dashuxiong_sender(r.text)
-                                logger.info(f"   👤 [發送者識別] QR Code 經頭像特徵確認為「大樹熊」發送 (匹配度: {dsx_score:.2f})")
-                        except Exception:
-                            pass
-                if all_urls:
-                    logger.info(f"   ✅ zxing 前處理方法 {i+1} 偵測到 {len(all_urls)} 個 QR codes")
-                    return all_urls
-            except Exception:
-                pass
+    # 3. 懶載入前處理影像：先灰階 -> 受限放大 -> 自適應二值化，任一步命中即刻返回
+    orig_w = float(frame.shape[1]) if frame.shape[1] > 0 else 1.0
+    processed_frames = []
 
-        if _PYZBAR_AVAILABLE:
-            try:
-                decoded_objs = decode(processed, symbols=[ZBarSymbol.QRCODE])
-                if decoded_objs:
-                    logger.info(
-                        f"   ✅ pyzbar 前處理方法 {i+1} 偵測到 {len(decoded_objs)} 個 QR codes"
-                    )
-                    for obj in decoded_objs:
-                        txt = obj.data.decode("utf-8")
-                        all_urls.add(txt)
-                        try:
-                            rect = (int(obj.rect.left / scale_div), int(obj.rect.top / scale_div), int(obj.rect.width / scale_div), int(obj.rect.height / scale_div))
-                            is_dsx, dsx_score, _ = is_dashuxiong_sender(frame, rect)
-                            if is_dsx:
-                                mark_dashuxiong_sender(txt)
-                                logger.info(f"   👤 [發送者識別] QR Code 經頭像特徵確認為「大樹熊」發送 (匹配度: {dsx_score:.2f})")
-                        except Exception:
-                            pass
-                    return all_urls
-            except Exception:
-                pass
+    def _try_pyzbar(img, label):
+        if not _PYZBAR_AVAILABLE:
+            return False
+        scale_div = img.shape[1] / orig_w
+        try:
+            decoded_objs = decode(img, symbols=[ZBarSymbol.QRCODE])
+            if decoded_objs:
+                logger.info(f"   ✅ pyzbar {label} 偵測到 {len(decoded_objs)} 個 QR codes")
+                for obj in decoded_objs:
+                    txt = obj.data.decode("utf-8")
+                    all_urls.add(txt)
+                    try:
+                        rect = (
+                            int(obj.rect.left / scale_div),
+                            int(obj.rect.top / scale_div),
+                            int(obj.rect.width / scale_div),
+                            int(obj.rect.height / scale_div),
+                        )
+                        is_dsx, dsx_score, _ = is_dashuxiong_sender(frame, rect)
+                        if is_dsx:
+                            mark_dashuxiong_sender(txt)
+                            logger.info(f"   👤 [發送者識別] QR Code 經頭像特徵確認為「大樹熊」發送 (匹配度: {dsx_score:.2f})")
+                    except Exception:
+                        pass
+                return True
+        except Exception:
+            pass
+        return False
 
-    # 儲存調試影像
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    processed_frames.append(gray)
+    if _ZXING_AVAILABLE:
+        try:
+            results = _read_barcodes_safe(gray)
+            for r in results:
+                if r.valid and r.text:
+                    all_urls.add(r.text)
+                    try:
+                        xs = [r.position.top_left.x, r.position.top_right.x, r.position.bottom_right.x, r.position.bottom_left.x]
+                        ys = [r.position.top_left.y, r.position.top_right.y, r.position.bottom_right.y, r.position.bottom_left.y]
+                        rect = (int(min(xs)), int(min(ys)), int(max(xs) - min(xs)), int(max(ys) - min(ys)))
+                        is_dsx, dsx_score, _ = is_dashuxiong_sender(frame, rect)
+                        if is_dsx:
+                            mark_dashuxiong_sender(r.text)
+                            logger.info(f"   👤 [發送者識別] QR Code 經頭像特徵確認為「大樹熊」發送 (匹配度: {dsx_score:.2f})")
+                    except Exception:
+                        pass
+            if all_urls:
+                logger.info(f"   ✅ zxing 前處理方法 1 偵測到 {len(all_urls)} 個 QR codes")
+                return all_urls
+        except Exception:
+            pass
+    if _try_pyzbar(gray, "前處理方法 1"):
+        return all_urls
+
+    # 受限放大：已達 2x Retina 尺寸 (>= 2200px) 不再放大，避免製造 15MP 超大影像
+    gh, gw = gray.shape[:2]
+    max_dim = max(gh, gw)
+    if max_dim < 1600:
+        upscaled = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    elif max_dim < 2200:
+        s = 2200.0 / float(max_dim)
+        upscaled = cv2.resize(gray, (int(gw * s), int(gh * s)), interpolation=cv2.INTER_CUBIC)
+    else:
+        upscaled = gray
+    processed_frames.append(upscaled)
+    if upscaled is not gray and _try_pyzbar(upscaled, "前處理方法 2"):
+        return all_urls
+
+    adaptive = cv2.adaptiveThreshold(
+        upscaled, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2
+    )
+    processed_frames.append(adaptive)
+    if _try_pyzbar(adaptive, "前處理方法 3"):
+        return all_urls
+
+    # 儲存調試影像（預設關閉，需透過 --save-debug 明確啟用）
     if save_debug and len(all_urls) == 0:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         debug_dir = os.path.join(os.path.dirname(__file__), "debug_screenshots")
@@ -4144,6 +4568,70 @@ def save_debug_screenshot(screenshot, label, template_path=None, match_pos=None)
         logger.debug(f"儲存除錯截圖失敗: {e}")
 
 
+def _build_cleanup_pionex_tabs_script(keep_token="", max_keep=1):
+    """產生安全清理舊 Pionex 紅包分頁的 AppleScript。
+    嚴格保護 /sign、/login、/register、非紅包分頁、keep_token 及最新 max_keep 個紅包分頁。"""
+    safe_token = re.sub(r"[^A-Za-z0-9_]", "", str(keep_token or ""))
+    return f'''
+    if application "Safari" is not running then
+        return "0"
+    end if
+
+    tell application "Safari"
+        set keepToken to "{safe_token}"
+        set maxKeep to {int(max_keep)}
+        set keptCount to 0
+        set closedCount to 0
+        set wCount to count of windows
+        repeat with wi from 1 to wCount
+            set w to window wi
+            set tCount to count of tabs of w
+            repeat with ti from tCount to 1 by -1
+                try
+                    set t to tab ti of w
+                    set u to (URL of t) as string
+                    set isPionex to (u contains "pionex.com")
+                    set isAuth to (u contains "/sign" or u contains "/login" or u contains "/register")
+                    set isRP to (u contains "red-packet" or u contains "redPacketToken" or u contains "redpackettoken" or u contains "bonus-claim" or u contains "bonus_task_id")
+                    if isPionex and isRP and (not isAuth) then
+                        set isKeptToken to (keepToken is not "" and u contains keepToken)
+                        if isKeptToken then
+                            set keptCount to keptCount + 1
+                        else if keptCount < maxKeep then
+                            set keptCount to keptCount + 1
+                        else
+                            close t
+                            set closedCount to closedCount + 1
+                        end if
+                    end if
+                end try
+            end repeat
+        end repeat
+        return closedCount as string
+    end tell
+    '''
+
+
+def cleanup_old_pionex_tabs(keep_token="", max_keep=None):
+    """安全關閉多餘的舊 Pionex 紅包/體驗金 Safari 分頁，防止分頁堆積耗盡 VM RAM 與 swap"""
+    if max_keep is None:
+        max_keep = getattr(args, "max_pionex_tabs", MAX_PIONEX_TABS)
+    if max_keep <= 0:
+        return 0
+    if not _is_app_running("Safari", "com.apple.Safari"):
+        return 0
+    script = _build_cleanup_pionex_tabs_script(keep_token=keep_token, max_keep=max_keep)
+    try:
+        res = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=6)
+        closed = int((res.stdout or "0").strip() or "0")
+        if closed > 0:
+            logger.info(f"🧹 [Safari 分頁清理] 已關閉 {closed} 個舊紅包分頁（保留最多 {max_keep} 個）")
+        return closed
+    except Exception as e:
+        logger.debug(f"清理舊 Safari 紅包分頁失敗: {e}")
+        return 0
+
+
 _claim_lock = threading.Lock()
 
 
@@ -4153,13 +4641,22 @@ def auto_click_pionex_buttons(target_url=""):
     with _claim_lock:
         _claiming_in_progress = True
         _last_claim_start_time = time.monotonic()
+        result = None
         try:
-            _do_auto_click(target_url)
+            result = _do_auto_click(target_url)
         finally:
             _claiming_in_progress = False
+            # 若並非需要登入狀態，安全清理多餘的舊紅包分頁避免記憶體/swap 堆積
+            if result != "login_required":
+                try:
+                    m = re.search(r'(?:redPacketToken|bonus_task_id)=([A-Za-z0-9_]+)', target_url or "", re.IGNORECASE)
+                    keep_tok = m.group(1) if m else ""
+                    cleanup_old_pionex_tabs(keep_token=keep_tok)
+                except Exception as e:
+                    logger.debug(f"領取後清理分頁例外: {e}")
             # 領取流程結束（無論成功或失敗），重新將 LINE 視窗激活回前景，避免 LINE 被瀏覽器遮蔽
             try:
-                subprocess.run(["osascript", "-e", 'tell application "LINE" to activate'], timeout=2)
+                _activate_line_native()
             except Exception:
                 pass
 
@@ -4197,11 +4694,11 @@ def _do_auto_click(target_url=""):
                 subprocess.run(['osascript', '-e', 'tell application "Safari" to activate'], timeout=3)
             except Exception:
                 pass
-            return
+            return "login_required"
         elif js_claim_res == "already_finished":
             logger.info("ℹ️ 偵測到紅包已搶光（紅包已經領完，下次請早）")
             send_line_push_notification(f"ℹ️ 【Pionex 派網】紅包已搶光（紅包已經領完，下次請早）。\n時間: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-            return
+            return "done"
         elif js_claim_res in [True, "clicked", "already_popup"]:
             logger.info(f"✅ JavaScript 點擊「立即領取紅包」成功（第 {attempt + 1} 次）")
             claimed = True
@@ -4268,9 +4765,10 @@ def _do_auto_click(target_url=""):
 
         logger.info("🎉 紅包已自動領取完成！")
         send_line_push_notification(f"🎉 【Pionex 派網】已自動領取紅包！\n時間: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        return
+        return "done"
 
     logger.warning("⚠️  未能完成領取「開」按鈕")
+    return "done"
 
 
 def are_tokens_similar(t1, t2):
@@ -4287,17 +4785,20 @@ def are_tokens_similar(t1, t2):
 
 
 def start_monitor():
+    _run_startup_init()
     previous_urls = set()
     processed_urls = _global_processed_urls
     processed_tokens = _global_processed_tokens
     logger.info("\n" + "=" * 50)
-    logger.info("🚀 LINE QR Code 自動偵測監控已啟動 (v3.0)")
-    logger.info(f"� 日誌檔案: {log_file}")
-    logger.info("�📍 已自動處理 Retina 螢幕解析度")
+    logger.info("🚀 LINE QR Code 自動偵測監控已啟動 (v3.1 perf)")
+    logger.info(f"📄 日誌檔案: {log_file}")
+    logger.info("📍 已自動處理 Retina 螢幕解析度（兩階段 1x ROI 探測 + 異動時 2x 滿解析度辨識）")
     logger.info("🔧 使用多種影像前處理方法提高辨識率")
-    logger.info("⚡ 每 0.1 秒極速高頻掃描，毫秒級即時反應")
+    logger.info(
+        f"⚡ 自適應掃描間隔: 活躍 {args.poll_interval:.1f}s / 閒置 {args.idle_poll_interval:.1f}s / 深度閒置 {args.deep_idle_poll_interval:.1f}s"
+    )
     if args.refresh_interval > 0:
-        logger.info(f"🔄 每 {args.refresh_interval} 秒自動激活 LINE 刷新訊息")
+        logger.info(f"🔄 每 {args.refresh_interval:g} 秒檢查激活 LINE 刷新訊息 (閒置門檻: {args.idle_threshold:g}s，前台時自動跳過)")
     else:
         logger.info("⚠️  已停用自動刷新 LINE (LINE 需在前台才能更新訊息)")
     if args.login_check_interval > 0:
@@ -4351,9 +4852,9 @@ def start_monitor():
 
     logger.info("=" * 50 + "\n")
 
-    # 📡 環境偵測：若在 VM 內執行，自動啟動右上角橫幅監聽器並啟用跨機通知轉發
+    # 📡 環境偵測：若在 VM 內執行，自動啟動右上角橫幅監聽器並共享視窗清單快取
     if is_running_in_vm():
-        start_banner_watcher()
+        start_banner_watcher(window_list_provider=get_cached_onscreen_windows)
         logger.info("📡 [環境偵測] 偵測到 VirtualBuddy VM 環境，已自動啟動 LINE 橫幅與事件轉發至 Mac mini")
     else:
         logger.info("🖥️  [環境偵測] 偵測到實體 Mac 環境，通知轉發功能已自動停用")
@@ -4374,12 +4875,14 @@ def start_monitor():
     check_count = 0
     start_time = time.monotonic()
     last_status_time = start_time
+    last_activity_time = start_time
+    last_safari_scan_time = 0.0
+    force_refresh_windows = False
     last_refresh_time = start_time - args.refresh_interval  # 啟動時立即刷新一次
-    last_dismiss_time = start_time - 5  # 啟動時立即檢查一次
     dismiss_system_dialogs()
     last_dismiss_time = time.monotonic()
     last_heartbeat_time = start_time  # 記錄上次發送心跳時間
-    save_debug_next = True  # 第一次儲存調試影像
+    save_debug_next = getattr(args, "save_debug", False)  # 預設不自動寫除錯 PNG 到磁碟
     consecutive_failures = 0  # 連續失敗次數
     last_logged_windows = None  # 記錄當前監控的視窗列表
 
@@ -4400,7 +4903,7 @@ def start_monitor():
             last_login_check_time = time.monotonic()
         else:
             pionex_is_logged_in = None
-            last_login_check_time = time.monotonic()  # 待入迴圈後 30 秒重試
+            last_login_check_time = time.monotonic()
 
     try:
         while True:
@@ -4408,8 +4911,8 @@ def start_monitor():
                 check_count += 1
                 current_time = time.monotonic()
 
-                # 每 10 秒輸出一次狀態
-                if current_time - last_status_time >= 10:
+                # 定期輸出狀態（預設 60 秒一次，降低日誌磁碟寫入）
+                if current_time - last_status_time >= args.status_interval:
                     logger.info(
                         f"⏱️  運行中... (已檢查 {check_count} 次, 已處理 {len(processed_urls)} 個 QR codes)"
                     )
@@ -4417,7 +4920,7 @@ def start_monitor():
                         logger.warning(f"⚠️  連續 {consecutive_failures} 次無法截取視窗")
                     last_status_time = current_time
 
-                # 登入狀態巡檢：已登入時每 24 小時檢查；未登入每 5 分鐘；未確認(Safari未開)每 30 秒
+                # 登入狀態巡檢：已登入時每 1 小時檢查；未登入每 1 分鐘；未確認(Safari未開)每 3 分鐘
                 if pionex_is_logged_in is True:
                     current_check_interval = args.login_check_interval
                 elif pionex_is_logged_in is False:
@@ -4439,63 +4942,133 @@ def start_monitor():
                             pionex_is_logged_in = False
                             last_login_check_time = time.monotonic()
                         else:
-                            # 檢查未成功（如 Safari 尚未開啟），30 秒後重試
                             pionex_is_logged_in = None
                             last_login_check_time = time.monotonic()
 
-                # Pionex 心跳保持：每 30 分鐘自動向 Safari 發送輕量心跳以保持 Token 活性
+                # Pionex 心跳保持：定期向 Safari 發送輕量心跳以保持 Token 活性
                 if args.heartbeat_interval > 0 and current_time - last_heartbeat_time >= args.heartbeat_interval:
                     if pionex_is_logged_in and not _claiming_in_progress:
                         send_pionex_heartbeat()
                     last_heartbeat_time = time.monotonic()
 
-                # 定期激活 LINE 以刷新訊息（背景執行緒執行，不阻塞主迴圈）
+                # 定期檢查激活 LINE 以刷新訊息（零 subprocess 閒置檢查，且 LINE 已在前景時自動跳過）
                 if args.refresh_interval > 0 and current_time - last_refresh_time >= args.refresh_interval:
-                    if get_system_idle_time() > IDLE_THRESHOLD:
+                    if get_system_idle_time() > args.idle_threshold:
                         last_refresh_time = time.monotonic()
                         threading.Thread(target=activate_line_for_refresh, daemon=True).start()
 
-                # 定期檢查並關閉系統彈窗（背景執行緒執行，每 25 秒一次，大幅減少 pgrep/osascript 系統開銷）
-                if current_time - last_dismiss_time >= 25 and not _claiming_in_progress:
+                # 定期檢查並關閉系統彈窗（每 30 秒一次，先由 Quartz 視窗清單預篩，無彈窗時零系統呼叫）
+                if current_time - last_dismiss_time >= 30 and not _claiming_in_progress:
                     last_dismiss_time = current_time
                     threading.Thread(target=dismiss_system_dialogs, daemon=True).start()
 
+                target_windows = get_target_windows(force_refresh=force_refresh_windows)
+                force_refresh_windows = False
 
-                frames = get_line_window_image()
-                if frames is not None:
+                if target_windows:
                     consecutive_failures = 0  # 重置失敗計數
-                    
+                    _prune_window_frame_sigs([w["window_id"] for w in target_windows])
+
                     # 追蹤視窗變動，即時記錄當前同步監控中的所有聊天視窗
-                    current_win_names = [f[3] for f in frames]
+                    current_win_names = [w["name"] for w in target_windows]
                     if current_win_names != last_logged_windows:
                         last_logged_windows = current_win_names
-                        logger.info(f"🪟 [全視窗同步監控] 當前共監控 {len(frames)} 個聊天室/視窗: {', '.join([f'「{name}」' for name in current_win_names])}")
+                        logger.info(
+                            f"🪟 [全視窗同步監控] 當前共監控 {len(target_windows)} 個聊天室/視窗: "
+                            f"{', '.join([f'「{name}」' for name in current_win_names])}"
+                        )
+
+                    # 篩選本輪需要掃描的視窗（Safari 依 --safari-scan-interval 節流）
+                    windows_to_scan = []
+                    for w in target_windows:
+                        if w["is_browser"] and (current_time - last_safari_scan_time < args.safari_scan_interval):
+                            continue
+                        windows_to_scan.append(w)
+
+                    # 對未被遮蔽且相鄰的多視窗合併為單次 1x 探測截圖，減少 replayd IPC 次數
+                    batch_probes = _capture_unoccluded_probe_batch(windows_to_scan)
+                    full_fallback_img = None
+                    full_fallback_scale = 2.0
+                    any_window_captured = False
+                    dump_requested = os.path.exists('/tmp/dump_line_frame')
 
                     # 處理所有視窗的截圖 (url -> 來源視窗名稱)
                     current_urls = {}
-                    for frame, window_id, bounds, win_name in frames:
-                        # 支援外部觸發即時視窗截圖除錯
-                        if os.path.exists('/tmp/dump_line_frame') and is_target_felisa_window(win_name):
+                    for w in windows_to_scan:
+                        window_id = w["window_id"]
+                        bounds = w["bounds"]
+                        win_name = w["name"]
+                        is_browser_win = w["is_browser"]
+
+                        if window_id in batch_probes:
+                            probe_img, is_roi = batch_probes[window_id]
+                        else:
+                            probe_img, is_roi = _capture_window_probe(window_id, bounds, is_browser=is_browser_win)
+
+                        if probe_img is None:
+                            force_refresh_windows = True
+                            if full_fallback_img is None:
+                                full_fallback_img, full_fallback_scale = _take_fullscreen(nominal_resolution=True)
+                            if full_fallback_img is not None:
+                                probe_img = _crop_window(full_fallback_img, bounds, full_fallback_scale)
+                                is_roi = False
+
+                        if probe_img is None:
+                            continue
+
+                        any_window_captured = True
+
+                        # 支援外部觸發即時視窗截圖除錯（在 unchanged 跳過前處理）
+                        if dump_requested and is_target_felisa_window(win_name):
                             try:
                                 os.remove('/tmp/dump_line_frame')
-                                cv2.imwrite('/tmp/line_debug.png', frame)
+                                dump_requested = False
+                                dump_frame = _capture_window_by_id(window_id, nominal_resolution=False) or probe_img
+                                cv2.imwrite('/tmp/line_debug.png', dump_frame)
                                 logger.info('📸 [除錯] 已成功儲存 Felisa 當前視窗截圖至 /tmp/line_debug.png')
                             except Exception as e:
                                 logger.debug(f"除錯畫面儲存失敗: {e}")
 
-                        # 畫面沒變就跳過偵測（已處理過的 URL 由 processed_urls 去重）
-                        if _frame_unchanged(window_id, frame):
+                        # 畫面沒變就跳過 Stage 2 滿解析度擷取與所有 QR/OCR 偵測
+                        if _frame_unchanged(window_id, probe_img, is_roi=is_roi):
+                            del probe_img
+                            continue
+
+                        last_activity_time = current_time
+
+                        # 瀏覽器視窗（Safari / Dia 等）僅需偵測 QR Code（fast_mode 跳過 pyzbar/前處理/OCR）
+                        if is_browser_win:
+                            last_safari_scan_time = current_time
+                            if probe_img.shape[1] >= 700:
+                                scan_frame = probe_img
+                            else:
+                                scan_frame = _capture_window_by_id(window_id, nominal_resolution=False)
+                                if scan_frame is None:
+                                    scan_frame = probe_img
+                            urls = detect_qrcodes(scan_frame, save_debug=save_debug_next, fast_mode=True)
+                            for u in urls:
+                                current_urls[u] = win_name
+                            if scan_frame is not probe_img:
+                                del scan_frame
+                            del probe_img
+                            continue
+
+                        # LINE 視窗有異動：執行 Stage 2 滿解析度 2x Retina 單視窗擷取，維持所有像素門檻 100% 相容
+                        del probe_img
+                        frame = _capture_window_by_id(window_id, nominal_resolution=False)
+                        if frame is None:
+                            full_hi, hi_scale = _take_fullscreen(nominal_resolution=False)
+                            if full_hi is not None:
+                                frame = _crop_window(full_hi, bounds, hi_scale)
+                                del full_hi
+                        if frame is None:
+                            force_refresh_windows = True
                             continue
 
                         # 1. 最優先執行極速 QR code 偵測（zxing-cpp 原圖僅需 ~3ms）
                         urls = detect_qrcodes(frame, save_debug=save_debug_next)
                         for u in urls:
                             current_urls[u] = win_name
-
-                        # 瀏覽器視窗（Safari / Dia 等）僅需偵測 QR Code，跳過昂貴的 Vision OCR 與文字/氣泡比對，極致節省 CPU
-                        is_browser_win = win_name.startswith("Safari") or win_name.startswith("Dia") or ("LINE" not in win_name)
-                        if is_browser_win:
-                            continue
 
                         # 2. 單一影格只執行一次 Vision OCR，由對話氣泡監控與密語偵測共用
                         ocr_items = run_vision_ocr(frame)
@@ -4508,8 +5081,12 @@ def start_monitor():
                         text_urls = detect_text_links(frame, ocr_items=ocr_items)
                         for u in text_urls:
                             current_urls[u] = win_name
-                        
-                    save_debug_next = False  # 只儲存第一次的調試影像
+
+                        del ocr_items, frame
+
+                    del batch_probes, full_fallback_img
+                    if any_window_captured:
+                        save_debug_next = False  # 僅處理一次除錯截圖請求
 
                     # 找出新出現且從未處理過的 QR codes / 密語連結（保留可信度優先順序）
                     new_urls = [u for u in current_urls if u not in processed_urls]
@@ -4662,6 +5239,11 @@ def start_monitor():
                             pass
                         break
 
+            # 每 1000 次循環檢查 launchd stdout/stderr 避免長期膨脹
+            if check_count % 1000 == 0:
+                _truncate_large_log(os.path.join(logs_dir, "launchd_stdout.log"))
+                _truncate_large_log(os.path.join(logs_dir, "launchd_stderr.log"))
+
             # 檢查運行時間
             if args.run_duration > 0:
                 elapsed_time = time.monotonic() - start_time
@@ -4671,7 +5253,14 @@ def start_monitor():
                     )
                     break
 
-            time.sleep(0.35)
+            idle_for = time.monotonic() - last_activity_time
+            if idle_for >= POLL_DEEP_IDLE_AFTER_SECONDS:
+                sleep_sec = args.deep_idle_poll_interval
+            elif idle_for >= POLL_IDLE_AFTER_SECONDS:
+                sleep_sec = args.idle_poll_interval
+            else:
+                sleep_sec = args.poll_interval
+            time.sleep(sleep_sec)
     except KeyboardInterrupt:
         logger.info("\n🛑 監控已停止。")
         logger.info(f"📊 總共處理了 {len(processed_urls)} 個 QR codes")
