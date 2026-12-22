@@ -6,6 +6,7 @@ import os
 import sys
 import time
 import json
+import atexit
 import urllib.request
 import urllib.error
 import urllib.parse
@@ -635,6 +636,112 @@ _RESTORED_PROCESSED_URLS = set()
 _RESTORED_PROCESSED_TOKENS = set()
 _startup_init_done = False
 
+# ────────────────────────────────────────────
+# macOS 防螢幕休眠 / 螢幕保護程式鎖屏保護（IOKit PreventUserIdleDisplaySleep）
+# ────────────────────────────────────────────
+_display_sleep_lock = threading.Lock()
+_display_sleep_assertion_id = None
+_caffeinate_proc = None
+_display_sleep_atexit_registered = False
+
+
+def _acquire_display_sleep_assertion(reason="AutoLINE QR monitor keep display awake"):
+    """建立 macOS PreventUserIdleDisplaySleep 電源斷言，防止 20 分鐘閒置觸發螢幕保護程式與鎖屏凍結 LINE 視窗。
+    優先使用零子行程的 IOKit ctypes (IOPMAssertionCreateWithName)，失敗時降級為 caffeinate -d -w <pid>。
+    回傳 ('iokit', assertion_id) / ('caffeinate', pid) / (None, None)。"""
+    global _display_sleep_assertion_id, _caffeinate_proc, _display_sleep_atexit_registered
+    with _display_sleep_lock:
+        if _display_sleep_assertion_id is not None:
+            return ("iokit", _display_sleep_assertion_id)
+        if _caffeinate_proc is not None and _caffeinate_proc.poll() is None:
+            return ("caffeinate", _caffeinate_proc.pid)
+
+        if not _display_sleep_atexit_registered:
+            atexit.register(_release_display_sleep_assertion)
+            _display_sleep_atexit_registered = True
+
+        # 1. 優先透過 IOKit 原生 API 建立斷言（0 子行程、0% CPU、0 磁碟寫入）
+        try:
+            import ctypes
+            cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+            iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+            cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+            cf.CFRelease.argtypes = [ctypes.c_void_p]
+            cf.CFRelease.restype = None
+            iokit.IOPMAssertionCreateWithName.argtypes = [
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)
+            ]
+            iokit.IOPMAssertionCreateWithName.restype = ctypes.c_int
+
+            k_utf8 = 0x08000100
+            atype = cf.CFStringCreateWithCString(None, b"PreventUserIdleDisplaySleep", k_utf8)
+            aname = cf.CFStringCreateWithCString(None, reason.encode("utf-8"), k_utf8)
+            try:
+                if atype and aname:
+                    aid = ctypes.c_uint32(0)
+                    ret = iokit.IOPMAssertionCreateWithName(atype, 255, aname, ctypes.byref(aid))
+                    if ret == 0 and aid.value:
+                        _display_sleep_assertion_id = int(aid.value)
+                        logger.info(
+                            f"🖥️  [防休眠保護] 已建立 IOKit PreventUserIdleDisplaySleep 斷言 (id={_display_sleep_assertion_id})，防止螢幕保護程式/鎖屏凍結 LINE 視窗"
+                        )
+                        return ("iokit", _display_sleep_assertion_id)
+            finally:
+                if atype:
+                    cf.CFRelease(atype)
+                if aname:
+                    cf.CFRelease(aname)
+        except Exception as e:
+            logger.debug(f"IOKit PreventUserIdleDisplaySleep 建立失敗，嘗試 caffeinate 備援: {e}")
+
+        # 2. 備援：啟動 caffeinate -d -w <pid>（隨主程式結束自動退出）
+        try:
+            proc = subprocess.Popen(
+                ["caffeinate", "-d", "-w", str(os.getpid())],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            _caffeinate_proc = proc
+            logger.info(f"🖥️  [防休眠保護] 已啟動 caffeinate -d 備援 (PID={proc.pid})")
+            return ("caffeinate", proc.pid)
+        except Exception as e:
+            logger.warning(f"⚠️  [防休眠保護] 無法建立防螢幕休眠斷言: {e}")
+            return (None, None)
+
+
+def _release_display_sleep_assertion():
+    """釋放 PreventUserIdleDisplaySleep 電源斷言或結束備援 caffeinate 行程。"""
+    global _display_sleep_assertion_id, _caffeinate_proc
+    with _display_sleep_lock:
+        released = False
+        if _display_sleep_assertion_id is not None:
+            aid = _display_sleep_assertion_id
+            _display_sleep_assertion_id = None
+            try:
+                import ctypes
+                iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+                iokit.IOPMAssertionRelease.argtypes = [ctypes.c_uint32]
+                iokit.IOPMAssertionRelease.restype = ctypes.c_int
+                if iokit.IOPMAssertionRelease(ctypes.c_uint32(aid)) == 0:
+                    released = True
+            except Exception as e:
+                logger.debug(f"釋放 IOKit 斷言失敗 (id={aid}): {e}")
+        if _caffeinate_proc is not None:
+            proc = _caffeinate_proc
+            _caffeinate_proc = None
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                released = True
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        return released
+
 
 def _run_startup_init():
     """執行啟動初始化（避免在 module import 或 --help 時產生檔案副作用與背景執行緒）"""
@@ -672,6 +779,7 @@ def _run_startup_init():
 
     extend_screencapture_approval()
     _start_approval_maintenance_daemon()
+    _acquire_display_sleep_assertion()
 
 
 def _get_process_phys_footprint_mb():
@@ -953,10 +1061,11 @@ def _build_window_roi_rect(bounds, is_browser=False):
 
 
 _OVERLAY_IGNORE_OWNERS = {"Window Server", "NotificationCenter", "通知中心", "ControlCenter", "Dock"}
+_SHIELD_WINDOW_OWNERS = {"loginwindow", "ScreenSaverEngine", "LockScreen"}
 
 
 def _is_window_occluded(target_index, target_bounds, raw_window_list):
-    """判斷目標視窗是否被前方不透明視窗遮蔽超過 1% 面積"""
+    """判斷目標視窗是否被前方不透明視窗（含鎖屏/螢幕保護程式遮罩視窗）遮蔽超過 1% 面積"""
     tx = float(target_bounds.get("X", 0))
     ty = float(target_bounds.get("Y", 0))
     tw = float(target_bounds.get("Width", 0))
@@ -967,10 +1076,11 @@ def _is_window_occluded(target_index, target_bounds, raw_window_list):
 
     for other in raw_window_list[:target_index]:
         layer = other.get("kCGWindowLayer", 0)
-        if layer > 10 or layer < 0:
-            continue
         owner = other.get("kCGWindowOwnerName", "") or ""
-        if owner in _OVERLAY_IGNORE_OWNERS:
+        is_shield = (layer >= 2000 and owner in _SHIELD_WINDOW_OWNERS)
+        if not is_shield and (layer > 10 or layer < 0):
+            continue
+        if not is_shield and owner in _OVERLAY_IGNORE_OWNERS:
             continue
         alpha = other.get("kCGWindowAlpha", 1.0)
         if alpha is not None and alpha <= 0.01:
@@ -3016,6 +3126,46 @@ def crop_line_image_card(frame, y_top_limit, tb_item, time_item=None):
         return None, None
 
 
+def _estimate_sender_base_x(items, fw, is_chat_noise_fn=None, is_toolbar_noise_fn=None):
+    """動態測定聊天室發言者抬頭的基準左側欄座標：
+    - 上界收緊至 0.16 * fw（發言者姓名約在 rx≈0.139，氣泡本文在 rx≈0.174，避免短氣泡字搶走 base_x）
+    - 依 x 座標分群（相鄰間距 <= 14px 同群），優先取「最左側且 >= 2 筆」的群組眾數，避免氣泡欄劫持或單點雜訊干擾。"""
+    from collections import Counter
+
+    x_min = int(0.08 * fw)
+    x_max = int(0.16 * fw)
+    left_x_candidates = []
+    for it in items:
+        t = (it.get("text") or "").strip()
+        if not t or len(t) > 16:
+            continue
+        x = it.get("x", 0)
+        ry = it.get("rel_y", 0.0)
+        rx = it.get("rel_x", 0.0)
+        if not (x_min <= x <= x_max and 0.08 <= ry <= 0.88):
+            continue
+        if is_chat_noise_fn is not None and is_chat_noise_fn(t, rx):
+            continue
+        if is_toolbar_noise_fn is not None and is_toolbar_noise_fn(t):
+            continue
+        left_x_candidates.append(x)
+
+    if not left_x_candidates:
+        return int(0.14 * fw)
+
+    sorted_xs = sorted(left_x_candidates)
+    clusters = [[sorted_xs[0]]]
+    for x in sorted_xs[1:]:
+        if x - clusters[-1][-1] <= 14:
+            clusters[-1].append(x)
+        else:
+            clusters.append([x])
+
+    multi_clusters = [c for c in clusters if len(c) >= 2]
+    chosen = multi_clusters[0] if multi_clusters else clusters[0]
+    return Counter(chosen).most_common(1)[0][0]
+
+
 def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利社—交流群", ocr_items=None):
     """
     針對熊熊福利社聊天室視窗，深度解析 LINE 對話氣泡與圖片：
@@ -3099,20 +3249,13 @@ def check_and_forward_felisa_messages(frame, window_name="LINE: 🐻熊熊福利
                 return True
             return False
 
-        # 動態測定聊天室發言者抬頭的基準左側欄座標 (排除公告橫幅、長文字與雜訊，取最常出現的對齊欄位)
-        left_x_candidates = [
-            it["x"] for it in items
-            if int(0.08 * fw) <= it["x"] <= int(0.18 * fw)
-            and 0.08 <= it["rel_y"] <= 0.88
-            and len(it["text"].strip()) <= 16
-            and not _is_chat_noise(it["text"].strip(), it["rel_x"])
-            and not _is_toolbar_noise(it["text"].strip())
-        ]
-        if left_x_candidates:
-            from collections import Counter
-            base_x = Counter(left_x_candidates).most_common(1)[0][0]
-        else:
-            base_x = int(0.14 * fw)
+        # 動態測定聊天室發言者抬頭的基準左側欄座標（避免氣泡內短文字 x≈0.174*fw 劫持 base_x 導致漏抓 Felisa）
+        base_x = _estimate_sender_base_x(
+            items,
+            fw,
+            is_chat_noise_fn=_is_chat_noise,
+            is_toolbar_noise_fn=_is_toolbar_noise,
+        )
 
         def _is_sender_header(it):
             t = it["text"].strip()
@@ -4003,7 +4146,9 @@ def check_pionex_login_status(notify_on_success=True, bring_to_front_if_expired=
 
 
 def activate_line_for_refresh():
-    """若 LINE 不在前景才以 AppKit 原生激活並模擬微小滑鼠移動以刷新訊息（零 osascript 開銷）。"""
+    """定期刷新 LINE 並維持輸入活性（零 osascript 開銷）：
+    - LINE 不在前景：以 AppKit 原生激活並送出 2 次滑鼠微移。
+    - LINE 已在前景：跳過激活（不搶焦點），仍送出 2 次滑鼠微移以重置 HIDIdleTime 並促使獨立聊天視窗維持重繪。"""
     if _claiming_in_progress:
         logger.debug("正在領取紅包，跳過 LINE 刷新")
         return False
@@ -4012,23 +4157,25 @@ def activate_line_for_refresh():
         logger.debug("剛完成紅包領取，跳過 LINE 刷新")
         return False
     fm_name, fm_bundle = _get_frontmost_app_info()
-    if fm_bundle == "jp.naver.line.mac" or (fm_name or "").lower() == "line":
-        logger.debug("LINE 已在前景，跳過喚醒刷新")
-        return False
+    line_is_frontmost = (fm_bundle == "jp.naver.line.mac" or (fm_name or "").lower() == "line")
     try:
         with objc.autorelease_pool():
-            # 只把 LINE app 帶到前景刷新訊息，不聚焦特定對話。
-            # 不可 AXRaise 個別聊天視窗——那會讓 LINE 把該對話標成已讀。
-            _activate_line_native()
-            time.sleep(0.1)
-            # 模擬滑鼠微移，強制 LINE 刷新訊息
+            if not line_is_frontmost:
+                # 只把 LINE app 帶到前景刷新訊息，不聚焦特定對話。
+                # 不可 AXRaise 個別聊天視窗——那會讓 LINE 把該對話標成已讀。
+                _activate_line_native()
+                time.sleep(0.1)
+            # 無論 LINE 是否已在前景，皆模擬滑鼠微移以重置系統閒置並促使 LINE 獨立聊天窗重繪
             pos = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
             move1 = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (pos.x + 1, pos.y), Quartz.kCGMouseButtonLeft)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, move1)
             time.sleep(0.05)
             move2 = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (pos.x, pos.y), Quartz.kCGMouseButtonLeft)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, move2)
-        logger.info("🔄 已激活 LINE 刷新訊息")
+        if line_is_frontmost:
+            logger.debug("🔄 LINE 已在前景，已送出輕量滑鼠微移維持視窗重繪與活躍")
+        else:
+            logger.info("🔄 已激活 LINE 刷新訊息")
         return True
     except Exception as e:
         logger.warning(f"⚠️  激活 LINE 失敗: {e}")
@@ -4798,7 +4945,7 @@ def start_monitor():
         f"⚡ 自適應掃描間隔: 活躍 {args.poll_interval:.1f}s / 閒置 {args.idle_poll_interval:.1f}s / 深度閒置 {args.deep_idle_poll_interval:.1f}s"
     )
     if args.refresh_interval > 0:
-        logger.info(f"🔄 每 {args.refresh_interval:g} 秒檢查激活 LINE 刷新訊息 (閒置門檻: {args.idle_threshold:g}s，前台時自動跳過)")
+        logger.info(f"🔄 每 {args.refresh_interval:g} 秒檢查激活 LINE 刷新訊息 (閒置門檻: {args.idle_threshold:g}s，前台時僅送滑鼠微移維持重繪)")
     else:
         logger.info("⚠️  已停用自動刷新 LINE (LINE 需在前台才能更新訊息)")
     if args.login_check_interval > 0:
@@ -5270,6 +5417,8 @@ def start_monitor():
 
         logger.error(traceback.format_exc())
         time.sleep(5)
+    finally:
+        _release_display_sleep_assertion()
 
 
 if __name__ == "__main__":

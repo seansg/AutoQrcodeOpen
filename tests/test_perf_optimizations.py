@@ -75,18 +75,27 @@ class TestAutoLinePerfOptimizations(unittest.TestCase):
         mock_q.assert_called_once()
         mock_run.assert_not_called()
 
-    def test_activate_line_skips_when_already_frontmost(self):
+    def test_activate_line_nudges_mouse_without_stealing_focus_when_frontmost(self):
+        fake_pos = types.SimpleNamespace(x=100.0, y=200.0)
         with mock.patch.object(
             self.mod, "_get_frontmost_app_info", return_value=("LINE", "jp.naver.line.mac")
         ), mock.patch.object(self.mod, "_activate_line_native") as mock_act, mock.patch.object(
+            self.mod.Quartz, "CGEventCreate", return_value=object()
+        ), mock.patch.object(
+            self.mod.Quartz, "CGEventGetLocation", return_value=fake_pos
+        ), mock.patch.object(
+            self.mod.Quartz, "CGEventCreateMouseEvent", return_value=object()
+        ), mock.patch.object(
             self.mod.Quartz, "CGEventPost"
         ) as mock_post, mock.patch.object(
+            self.mod.time, "sleep"
+        ), mock.patch.object(
             self.mod.subprocess, "run"
         ) as mock_run:
             ok = self.mod.activate_line_for_refresh()
-        self.assertFalse(ok)
+        self.assertTrue(ok)
         mock_act.assert_not_called()
-        mock_post.assert_not_called()
+        self.assertEqual(mock_post.call_count, 2)
         mock_run.assert_not_called()
 
     def test_activate_line_uses_appkit_when_background(self):
@@ -593,6 +602,118 @@ class TestAutoLinePerfOptimizations(unittest.TestCase):
             self.assertEqual(self.vmf._find_notification_center_wid(window_list=shared_ws), 23)
             self.assertEqual(self.vmf._find_line_floating_notifs(window_list=shared_ws), [55])
         mock_cw.assert_not_called()
+
+    def test_display_sleep_assertion_acquire_and_release(self):
+        # Ensure clean initial state
+        self.mod._release_display_sleep_assertion()
+        mode, val = self.mod._acquire_display_sleep_assertion("AutoLINE unit test assertion")
+        try:
+            self.assertEqual(mode, "iokit")
+            self.assertIsInstance(val, int)
+            self.assertGreater(val, 0)
+            # Idempotent re-acquire returns the same assertion id
+            mode2, val2 = self.mod._acquire_display_sleep_assertion("AutoLINE unit test assertion")
+            self.assertEqual((mode2, val2), (mode, val))
+        finally:
+            released = self.mod._release_display_sleep_assertion()
+        self.assertTrue(released)
+        self.assertIsNone(self.mod._display_sleep_assertion_id)
+
+        # Fallback to caffeinate -d -w <pid> when IOKit ctypes fails
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 54321
+        fake_proc.poll.return_value = None
+        with mock.patch("ctypes.CDLL", side_effect=OSError("no IOKit")), mock.patch.object(
+            self.mod.subprocess, "Popen", return_value=fake_proc
+        ) as mock_popen:
+            fb_mode, fb_val = self.mod._acquire_display_sleep_assertion("fallback test")
+            self.assertEqual((fb_mode, fb_val), ("caffeinate", 54321))
+            mock_popen.assert_called_once()
+            self.assertEqual(mock_popen.call_args[0][0][:3], ["caffeinate", "-d", "-w"])
+            self.assertTrue(self.mod._release_display_sleep_assertion())
+            fake_proc.terminate.assert_called_once()
+
+    def test_is_window_occluded_detects_lock_shield_windows(self):
+        ws = [
+            {
+                "kCGWindowOwnerName": "Window Server",
+                "kCGWindowLayer": 2147483630,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 1536, "Height": 895},
+            },
+            {
+                "kCGWindowOwnerName": "loginwindow",
+                "kCGWindowLayer": 2001,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 1536, "Height": 895},
+            },
+            {
+                "kCGWindowOwnerName": "LINE",
+                "kCGWindowLayer": 0,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowBounds": {"X": 1132, "Y": 30, "Width": 403, "Height": 806},
+            },
+        ]
+        # Shield window at layer 2001 must mark LINE occluded
+        self.assertTrue(self.mod._is_window_occluded(2, ws[2]["kCGWindowBounds"], ws))
+        # ScreenSaverEngine shield at layer 2000 also occludes
+        ws_ss = [
+            {
+                "kCGWindowOwnerName": "ScreenSaverEngine",
+                "kCGWindowLayer": 2000,
+                "kCGWindowAlpha": 1.0,
+                "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 1536, "Height": 895},
+            },
+            ws[2],
+        ]
+        self.assertTrue(self.mod._is_window_occluded(1, ws_ss[1]["kCGWindowBounds"], ws_ss))
+        # Normal Window Server high-layer indicator alone does NOT occlude
+        ws_normal = [ws[0], ws[2]]
+        self.assertFalse(self.mod._is_window_occluded(1, ws_normal[1]["kCGWindowBounds"], ws_normal))
+
+    def test_felisa_base_x_not_hijacked_by_short_bubbles(self):
+        # Exact reproduction of 2026-12-22 12:34 wid=94 (fw=806, fh=1612):
+        # 4 sender headers at x=112..114 vs 5 short chat bubbles at x=140
+        fw, fh = 806, 1612
+        ocr_items = [
+            {"text": "GG先生", "x": 112, "y": 325, "w": 80, "h": 24, "rel_x": 112 / fw, "rel_y": 325 / fh},
+            {"text": "我颱風天考試怎麼過的都不知道", "x": 140, "y": 381, "w": 360, "h": 28, "rel_x": 140 / fw, "rel_y": 381 / fh},
+            {"text": "GG先生", "x": 112, "y": 473, "w": 80, "h": 24, "rel_x": 112 / fw, "rel_y": 473 / fh},
+            {"text": "考官如果在那邊叫你快就把他當石", "x": 140, "y": 529, "w": 391, "h": 30, "rel_x": 140 / fw, "rel_y": 529 / fh},
+            {"text": "頭", "x": 140, "y": 567, "w": 28, "h": 28, "rel_x": 140 / fw, "rel_y": 567 / fh},
+            {"text": "QQi-Z", "x": 112, "y": 658, "w": 72, "h": 24, "rel_x": 112 / fw, "rel_y": 658 / fh},
+            {"text": "石頭人", "x": 140, "y": 714, "w": 80, "h": 28, "rel_x": 140 / fw, "rel_y": 714 / fh},
+            {"text": "Felisa", "x": 112, "y": 805, "w": 65, "h": 23, "rel_x": 112 / fw, "rel_y": 805 / fh},
+            {"text": "蛤我的考官超嚴格的嗚嗚嗚", "x": 140, "y": 861, "w": 313, "h": 28, "rel_x": 140 / fw, "rel_y": 861 / fh},
+            {"text": "GG先生", "x": 114, "y": 953, "w": 80, "h": 24, "rel_x": 114 / fw, "rel_y": 953 / fh},
+        ]
+        self.assertEqual(self.mod._estimate_sender_base_x(ocr_items, fw), 112)
+
+        # Wide window (fw=1200) where bubbles (x=156, rx=0.13) also fall below 0.16*fw:
+        # leftmost multi-item cluster (x=120) must still win over bubble cluster (x=156)
+        wide_items = [
+            {"text": "Felisa", "x": 120, "y": 200, "w": 60, "h": 24, "rel_x": 0.10, "rel_y": 0.20},
+            {"text": "短句一", "x": 156, "y": 240, "w": 80, "h": 24, "rel_x": 0.13, "rel_y": 0.24},
+            {"text": "短句二", "x": 156, "y": 280, "w": 80, "h": 24, "rel_x": 0.13, "rel_y": 0.28},
+            {"text": "短句三", "x": 156, "y": 320, "w": 80, "h": 24, "rel_x": 0.13, "rel_y": 0.32},
+            {"text": "GG先生", "x": 120, "y": 400, "w": 70, "h": 24, "rel_x": 0.10, "rel_y": 0.40},
+            {"text": "短句四", "x": 156, "y": 440, "w": 80, "h": 24, "rel_x": 0.13, "rel_y": 0.44},
+        ]
+        self.assertEqual(self.mod._estimate_sender_base_x(wide_items, 1200), 120)
+
+        # End-to-end check_and_forward_felisa_messages detects and forwards Felisa's 12:34 message
+        blank_frame = np.full((fh, fw, 3), 240, dtype=np.uint8)
+        with mock.patch.object(self.mod, "_VISION_AVAILABLE", True), mock.patch.object(
+            self.mod, "is_felisa_message_duplicate", return_value=False
+        ), mock.patch.object(self.mod, "show_macos_notification") as mock_notif, mock.patch.object(
+            self.mod, "send_felisa_telegram_notification"
+        ) as mock_tg, mock.patch.object(
+            self.mod, "record_felisa_message_processed"
+        ) as mock_rec:
+            self.mod.check_and_forward_felisa_messages(blank_frame, ocr_items=ocr_items)
+        mock_tg.assert_called_once_with("Felisa: 蛤我的考官超嚴格的嗚嗚嗚")
+        mock_rec.assert_called_once_with("蛤我的考官超嚴格的嗚嗚嗚")
+        mock_notif.assert_called_once()
 
 
 if __name__ == "__main__":
